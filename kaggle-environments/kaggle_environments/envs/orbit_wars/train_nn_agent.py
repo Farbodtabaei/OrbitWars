@@ -430,11 +430,11 @@ def main():
     parser.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--hidden_dim', type=int, default=128, help='Hidden dimension')
     parser.add_argument('--eval_games', type=int, default=10, help='Number of games for evaluation')
-    parser.add_argument('--save_path', type=str, default='nn_agent_weights.pth', help='Path to save model')
+    parser.add_argument('--save_path', type=str, default='/kaggle/working/nn_agent_weights.pth', help='Path to save model (./ or /kaggle/working/)')
     parser.add_argument('--use_rule_based', action='store_true', help='Use rule_based_agent instead of starter_agent')
     parser.add_argument('--augment', action='store_true', help='Use data augmentation (4x more data)')
     parser.add_argument('--patience', type=int, default=10, help='Early stopping patience')
-    parser.add_argument('--demo_path', type=str, default='demonstrations.pkl', help='Path to save/load demonstrations')
+    parser.add_argument('--demo_path', type=str, default='/kaggle/working/demonstrations.pkl', help='Path to save/load demonstrations (./ or /kaggle/working/)')
     parser.add_argument('--load_demos', action='store_true', help='Load demonstrations from file instead of collecting')
 
     args = parser.parse_args()
@@ -459,6 +459,9 @@ def main():
             return
 
         # Save demonstrations for future use
+        demo_dir = os.path.dirname(args.demo_path)
+        if demo_dir:
+            os.makedirs(demo_dir, exist_ok=True)
         print(f"Saving demonstrations to {args.demo_path}...")
         with open(args.demo_path, 'wb') as f:
             pickle.dump(demonstrations, f)
@@ -515,6 +518,11 @@ def main():
         if val_metrics['planet_accuracy'] > best_val_accuracy:
             best_val_accuracy = val_metrics['planet_accuracy']
             patience_counter = 0
+            # Ensure save directory exists
+            save_dir = os.path.dirname(args.save_path)
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+
             torch.save({
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
@@ -588,11 +596,16 @@ def main():
         'teacher': 'rule_based_agent' if args.use_rule_based else 'starter_agent',
         'augmentation': args.augment
     }
+    # Default results path should be in /kaggle/working/ to persist in Kaggle output
+    results_path = '/kaggle/working/training_results.json'
+    results_dir = os.path.dirname(results_path)
+    if results_dir:
+        os.makedirs(results_dir, exist_ok=True)
 
-    with open('training_results.json', 'w') as f:
+    with open(results_path, 'w') as f:
         json.dump(results, f, indent=2)
 
-    print(f"\nResults saved to training_results.json")
+    print(f"\nResults saved to {results_path}")
 
 
 if __name__ == '__main__':
