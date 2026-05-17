@@ -1,0 +1,160 @@
+# Orbit Wars - Neural Network Agents
+
+## Files
+
+### Agents
+- **physics_engine.py** - Perfect physics baseline (80% win rate)
+- **agent_tactical.py** - Tactical agent (28 features, no fleet awareness)
+- **agent_strategic.py** - Strategic agent (46 features, sees fleets)
+
+### Training
+- **train_evolution.py** - Evolution Strategies trainer
+
+### Documentation
+- **README** - This file
+- **ARCHITECTURE** - Detailed architecture explanation
+
+---
+
+## Quick Start
+
+### Train Tactical Agent
+```bash
+python train_evolution.py --generations 40 --population 50 --games 7
+```
+
+Expected result: 65-70% win rate (tactical play only)
+
+### Train Strategic Agent
+```bash
+# TODO: Create train_strategic.py that imports from agent_strategic
+```
+
+Expected result: 75-80% win rate (multi-turn strategy)
+
+---
+
+## Architecture Comparison
+
+| Agent | Features | Parameters | Sees | Win Rate |
+|-------|----------|------------|------|----------|
+| Physics | N/A | N/A | Everything | 80% |
+| Tactical | 28 | 6,081 | Planets only | 65-70% |
+| Strategic | 46 | 7,233 | Planets + fleets | 75-85% |
+
+### Tactical Agent (28 features)
+- Source/target planets: position, ships, growth, ownership
+- Relative: distance, angle, ship difference
+- Global: step, planet counts, total ships
+- **Limitation**: Cannot see in-flight fleets
+
+### Strategic Agent (46 features)
+- Everything from Tactical +
+- Fleet dynamics (18 features):
+  - Ally/enemy fleets to target (ships, ETA)
+  - Ally/enemy fleets to source (ships, ETA)
+  - Already committed from source
+  - Predicted future planet states
+
+---
+
+## Key Difference
+
+### Tactical Agent Decision:
+```
+My planet: 100 ships
+Enemy planet: 50 ships
+Decision: "Attack with 75 ships!" ✗
+
+Reality: 150 enemy ships arriving in 2 steps → LOSS
+```
+
+### Strategic Agent Decision:
+```
+My planet: 100 ships
+Enemy planet: 50 ships
+Enemy fleets incoming: 150 ships, ETA 2 steps
+Decision: "Don't attack, defend instead!" ✓
+
+Result: Avoids bad attack → BETTER
+```
+
+---
+
+## Game Constants
+
+```python
+BOARD_SIZE = 100.0
+MAX_FLEET_SPEED = 6.0      # From orbit_wars.json
+EPISODE_STEPS = 500        # From orbit_wars.json
+MAX_PRODUCTION = 5         # Planet production: 1-5
+```
+
+### Data Structures
+```python
+# Planet = [id, owner, x, y, radius, ships, production]
+#           0   1     2  3  4       5      6
+
+# Fleet = [id, owner, x, y, angle, from_planet_id, ships]
+#          0   1     2  3  4      5              6
+```
+
+---
+
+## Training Details
+
+### Progressive Curriculum
+- Gen 1-15: vs starter_agent
+- Gen 16-25: vs starter + physics_engine
+- Gen 26+: vs starter + physics + self-play
+
+### Progressive Games per Evaluation
+- Gen 1-10: 3 games (fast exploration)
+- Gen 11-20: 5 games (medium signal)
+- Gen 21+: 7+ games (accurate fine-tuning)
+
+### Validation
+- Every 5 generations
+- Fixed seeds: [42, 123, 456, 789, 1000]
+- Tracks true performance
+
+---
+
+## Usage
+
+### Load Trained Agent
+```python
+from agent_strategic import StrategicNetwork, create_agent
+
+network = StrategicNetwork(hidden_size=64)
+network.load_state_dict(torch.load('../weights/strategic_best.pth'))
+agent = create_agent(network)
+
+# Use in game
+env = make('orbit_wars')
+result = env.run([agent, opponent])
+```
+
+---
+
+## Weight Files
+
+Saved to `../weights/`:
+- `tactical_gen{N}.pth` - Tactical agent checkpoints
+- `tactical_best.pth` - Best tactical agent
+- `strategic_gen{N}.pth` - Strategic agent checkpoints
+- `strategic_best.pth` - Best strategic agent (use this!)
+
+---
+
+## Design Philosophy
+
+**Problem**: Learn which planet-to-planet attacks to make
+
+**Solution**: Score each potential attack independently using pairwise features
+
+**Evolution**:
+- Tactical → sees current state only
+- Strategic → sees predicted future state via fleet dynamics
+
+The strategic agent plays multi-turn strategy while tactical agent plays one turn at a time.

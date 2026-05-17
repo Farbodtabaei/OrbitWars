@@ -1,1 +1,40 @@
 kaggle-environments/kaggle_environments/envs/orbit_wars/demonstrations.pkl
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# Weights and model files
+weights/
+*.pth
+*.pkl
+*.ckpt
+
+# Training outputs
+replays/
+*.html
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.tmp
+tmp/
+temp/
