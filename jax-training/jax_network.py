@@ -1,0 +1,166 @@
+"""
+JAX/Flax Dual-Head Strategic Agent Networks
+
+This module defines the neural network architectures used for training.
+For feature encoding and game logic, see jax_strategic_agent.py.
+For action generation, see jax_policy.py.
+
+Network Outputs:
+1. Score - Which planet pair to attack (WHERE)
+2. Ship Fraction - What % of ships to send (HOW MANY)
+
+This allows the agent to:
+- Hold reserves for defense
+- Multi-pronged attacks with different strengths
+- Adaptive strategy based on threat level
+
+Available Networks:
+- StrategicNetworkDualHead: Standard dual-head (4.6K params, fast training)
+- StrategicNetworkDualHeadDeep: Deeper variant (23K params, longer training)
+"""
+
+import jax
+import jax.numpy as jnp
+import flax.linen as nn
+from typing import Tuple
+
+
+class StrategicNetworkDualHead(nn.Module):
+    """Standard dual-head network for tactical decision making
+
+    Architecture:
+    - 2 shared hidden layers (64 units each)
+    - 2 separate heads (32 units + output each)
+    - Total: ~4,600 parameters
+    - Recommended for: Quick iterations, <100 generations
+
+    Input: [batch, 52] feature vectors (see jax_strategic_agent.py for encoding)
+    Output: (scores, ship_fractions)
+        - scores: [batch] attack priority scores (unbounded)
+        - ship_fractions: [batch] fraction of ships to send (0.1-0.95)
+    """
+    hidden_size: int = 64
+
+    @nn.compact
+    def __call__(self, pair_features) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        x = pair_features
+
+        # Shared feature extraction
+        x = nn.Dense(self.hidden_size)(x)
+        x = nn.relu(x)
+        x = nn.Dense(self.hidden_size)(x)
+        x = nn.relu(x)
+
+        # HEAD 1: Score (target prioritization)
+        score_head = nn.Dense(self.hidden_size // 2)(x)
+        score_head = nn.relu(score_head)
+        scores = nn.Dense(1)(score_head).squeeze(-1)
+
+        # HEAD 2: Ship fraction (resource allocation)
+        fraction_head = nn.Dense(self.hidden_size // 2)(x)
+        fraction_head = nn.relu(fraction_head)
+        ship_fractions = nn.Dense(1)(fraction_head)
+        ship_fractions = nn.sigmoid(ship_fractions).squeeze(-1)
+        ship_fractions = jnp.clip(ship_fractions, 0.1, 0.95)
+
+        return scores, ship_fractions
+
+
+class StrategicNetworkDualHeadDeep(nn.Module):
+    """Deeper dual-head network with increased capacity
+
+    Architecture:
+    - 3 shared hidden layers (128→128→64 units)
+    - 2 deeper heads (64→32→output each)
+    - Total: ~23,000 parameters
+    - Recommended for: Extended training, 100+ generations
+
+    Input: [batch, 52] feature vectors
+    Output: (scores, ship_fractions)
+        - scores: [batch] attack priority scores (unbounded)
+        - ship_fractions: [batch] fraction of ships to send (0.1-0.95)
+    """
+    hidden_size: int = 128
+
+    @nn.compact
+    def __call__(self, pair_features) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        x = pair_features
+
+        # Deeper shared feature extraction
+        x = nn.Dense(self.hidden_size)(x)
+        x = nn.relu(x)
+        x = nn.Dense(self.hidden_size)(x)
+        x = nn.relu(x)
+        x = nn.Dense(self.hidden_size // 2)(x)
+        x = nn.relu(x)
+
+        # HEAD 1: Score (deeper prioritization)
+        score_head = nn.Dense(self.hidden_size // 2)(x)
+        score_head = nn.relu(score_head)
+        score_head = nn.Dense(self.hidden_size // 4)(score_head)
+        score_head = nn.relu(score_head)
+        scores = nn.Dense(1)(score_head).squeeze(-1)
+
+        # HEAD 2: Ship fraction (deeper allocation)
+        fraction_head = nn.Dense(self.hidden_size // 2)(x)
+        fraction_head = nn.relu(fraction_head)
+        fraction_head = nn.Dense(self.hidden_size // 4)(fraction_head)
+        fraction_head = nn.relu(fraction_head)
+        ship_fractions = nn.Dense(1)(fraction_head)
+        ship_fractions = nn.sigmoid(ship_fractions).squeeze(-1)
+        ship_fractions = jnp.clip(ship_fractions, 0.1, 0.95)
+
+        return scores, ship_fractions
+
+
+if __name__ == "__main__":
+    from jax import random
+
+    print("="*80)
+    print("JAX Dual-Head Strategic Network Test")
+    print("="*80)
+    print()
+
+    # Test standard network
+    print("[1/2] Standard Dual-Head Network")
+    print("-" * 80)
+    key = random.PRNGKey(0)
+    network = StrategicNetworkDualHead(hidden_size=64)
+    dummy_input = jnp.ones((10, 52))
+    params = network.init(key, dummy_input)
+    param_count = sum(x.size for x in jax.tree_util.tree_leaves(params))
+
+    scores, ship_fractions = network.apply(params, dummy_input)
+
+    print(f"Parameters: {param_count:,} (~{param_count*4//1024}KB saved)")
+    print(f"Output shapes: scores={scores.shape}, fractions={ship_fractions.shape}")
+    print(f"Fraction range: [{float(jnp.min(ship_fractions)):.3f}, {float(jnp.max(ship_fractions)):.3f}]")
+    print(f"Use case: Quick training (<100 generations)")
+    print()
+
+    # Test deep network
+    print("[2/2] Deep Dual-Head Network")
+    print("-" * 80)
+    key = random.PRNGKey(1)
+    network_deep = StrategicNetworkDualHeadDeep(hidden_size=128)
+    params_deep = network_deep.init(key, dummy_input)
+    param_count_deep = sum(x.size for x in jax.tree_util.tree_leaves(params_deep))
+
+    scores_deep, fractions_deep = network_deep.apply(params_deep, dummy_input)
+
+    print(f"Parameters: {param_count_deep:,} (~{param_count_deep*4//1024}KB saved)")
+    print(f"Output shapes: scores={scores_deep.shape}, fractions={fractions_deep.shape}")
+    print(f"Fraction range: [{float(jnp.min(fractions_deep)):.3f}, {float(jnp.max(fractions_deep)):.3f}]")
+    print(f"Use case: Extended training (100+ generations)")
+    print()
+
+    print("="*80)
+    print("Summary")
+    print("="*80)
+    print(f"Standard vs Deep: {param_count:,} vs {param_count_deep:,} params ({param_count_deep//param_count:.1f}x larger)")
+    print()
+    print("Architecture Features:")
+    print("  • Dual-head output: WHERE to attack + HOW MANY ships")
+    print("  • Ship fractions: clipped to [0.1, 0.95] for reserves")
+    print("  • Enables: multi-pronged attacks, defensive reserves")
+    print("="*80)
