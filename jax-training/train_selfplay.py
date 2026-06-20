@@ -42,7 +42,7 @@ import json
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from jax_selfplay_trainer import SelfPlayESTrainer
+from jax_selfplay_trainer import SelfPlayESTrainer, OpponentPool
 from jax_network import StrategicNetworkDualHead
 from replay_utils import generate_replay
 from precise_expansion_agent import generate_actions_precise_expansion
@@ -314,6 +314,19 @@ def main():
             # Old format (just weights, no opponent pool)
             print(f'  [WARN] Loading old checkpoint format (no opponent pool)')
             trainer.load_params(args.resume)
+
+            # CRITICAL FIX (2026-06-20): the trainer's __init__ seeds the opponent pool
+            # with add_agent(self.flat_params, gen=0) BEFORE load_params runs - so the
+            # pool's Gen-0 "global champion" captured the RANDOM init weights, not these
+            # loaded ones. That made "Best"/"Random" opponents an untrained network: the
+            # agent scored ~100% vs them (meaningless) while only "vs Precise" was a real
+            # test. Re-seed the pool with the loaded weights so self-play opponents are
+            # the actual trained agent, not noise. (The new-checkpoint path above already
+            # restores a real pool via load_checkpoint, so this only fixes raw-.npy resume.)
+            trainer.opponent_pool = OpponentPool(max_size=trainer.pool_size)
+            trainer.opponent_pool.add_agent(trainer.flat_params, generation=0, elo=1200.0)
+            print(f'  [FIX] Re-seeded opponent pool Gen-0 champion with LOADED weights '
+                  f'(was random init)')
 
             # Try to extract generation number from filename
             import re

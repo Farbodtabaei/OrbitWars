@@ -680,45 +680,64 @@ class SelfPlayESTrainer:
 
             batch_size = jax.tree.leaves(states)[0].shape[0]
 
-            # Generate actions for all players in each game
+            # Generate actions for all players in each game.
+            #
+            # PERF (2026-06-20): the old version vmapped over all 4 player slots and, for
+            # EACH slot, computed ALL THREE policies (agent net + opponent net + precise
+            # expansion) = 12 full policy evaluations per game-step, then masked most away.
+            # This recomputes each policy only where it is actually used. Identical actions.
+            #
+            # Correctness across modes is preserved by branching on the STATIC mix_2p_4p
+            # flag (self is a static jit arg, so this Python `if` is resolved at trace time):
+            #   - 4-PLAYER: every active non-agent slot is a DISTINCT opponent owning
+            #     different planets, so the opponent policy MUST be evaluated at each slot's
+            #     own player_id. Kept fully general; only the agent policy is hoisted to a
+            #     single evaluation (was recomputed for all 4 slots).
+            #   - 2-PLAYER (the training mode): exactly one opponent, at the lone active
+            #     non-agent slot. Agent + opponent each evaluated ONCE, and lax.cond (called
+            #     OUTSIDE vmap, so it truly skips a branch) computes only the opponent policy
+            #     actually selected by opp_type - precise OR network, never both. 12 -> 2.
+            no_action = jnp.full((20, 3), -1.0)
+
             def get_actions_for_game(state, agent_params, opp_params, opp_type, agent_position):
-                """Generate actions for all players in game (2-player or 4-player).
+                num_agents = state.num_agents
 
-                Agent plays from agent_position, all other positions are opponents.
-                """
-                num_agents = state.num_agents  # 2 or 4
+                # Agent policy: evaluate ONCE at its own position.
+                action_agent = generate_actions_from_dual_network(
+                    agent_params, self.network, state, agent_position)
 
-                # Generate actions for all 4 possible positions (mask unused ones)
-                def get_action_for_player(player_id):
-                    is_agent = (player_id == agent_position)
-                    is_active = (player_id < num_agents)
+                if self.mix_2p_4p:
+                    # 4-player: opponent evaluated per slot at its own player_id (both
+                    # policies traced under vmap; selected by opp_type). Agent reused.
+                    def place(player_id):
+                        is_active = player_id < num_agents
+                        is_agent = player_id == agent_position
+                        a_net = generate_actions_from_dual_network(
+                            opp_params, self.network, state, player_id)
+                        a_pre = generate_actions_precise_expansion(state, player_id)
+                        action_opp = jnp.where(opp_type == 3, a_pre, a_net)
+                        chosen = jnp.where(is_agent, action_agent, action_opp)
+                        return jnp.where(is_active, chosen, no_action)
+                    return vmap(place)(jnp.arange(4))
 
-                    # Agent action
-                    action_agent = generate_actions_from_dual_network(
-                        agent_params, self.network, state, player_id
-                    )
+                # 2-player fast path: the single opponent occupies the active slot that is
+                # not the agent (active slots are {0,1} when num_agents==2). lax.cond runs
+                # only the selected opponent policy (skips precise for champion/random games
+                # and skips the network for precise games) - exact, just less compute.
+                opp_pid = jnp.where(agent_position == 0, 1, 0)
+                action_opp = jax.lax.cond(
+                    opp_type == 3,
+                    lambda: generate_actions_precise_expansion(state, opp_pid),
+                    lambda: generate_actions_from_dual_network(
+                        opp_params, self.network, state, opp_pid),
+                )
 
-                    # Opponent action
-                    action_opp_network = generate_actions_from_dual_network(
-                        opp_params, self.network, state, player_id
-                    )
-                    action_opp_precise = generate_actions_precise_expansion(state, player_id)
-
-                    # Select based on opponent type (3=precise scripted, else network).
-                    # Type 2 (simple) was removed - precise is the sole scripted baseline.
-                    action_opp = jnp.where(opp_type == 3, action_opp_precise,
-                                           action_opp_network)
-
-                    # Select agent or opponent
-                    action = jnp.where(is_agent, action_agent, action_opp)
-
-                    # Mask out if not active player
-                    no_action = jnp.full((20, 3), -1.0)
-                    return jnp.where(is_active, action, no_action)
-
-                # Generate for all 4 positions (JAX JIT compatible)
-                actions = vmap(get_action_for_player)(jnp.arange(4))
-                return actions
+                def place(player_id):
+                    is_active = player_id < num_agents
+                    is_agent = player_id == agent_position
+                    chosen = jnp.where(is_agent, action_agent, action_opp)
+                    return jnp.where(is_active, chosen, no_action)
+                return vmap(place)(jnp.arange(4))
 
             # Batch all actions
             actions = vmap(get_actions_for_game)(states, agent_params_dicts, opponent_params_dicts, opponent_types, agent_positions)
