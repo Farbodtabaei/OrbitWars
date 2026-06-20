@@ -16,7 +16,7 @@ This allows the agent to:
 
 Available Networks:
 - StrategicNetworkDualHead: Standard dual-head (4.6K params, fast training)
-- StrategicNetworkDualHeadDeep: Deeper variant (23K params, longer training)
+- StrategicNetworkDualHeadDeep: Deeper variant (22K params, longer training)
 """
 
 import jax
@@ -26,39 +26,43 @@ from typing import Tuple
 
 
 class StrategicNetworkDualHead(nn.Module):
-    """Standard dual-head network for tactical decision making
+    """Configurable dual-head network for tactical decision making
 
     Architecture:
-    - 2 shared hidden layers (64 units each)
-    - 2 separate heads (32 units + output each)
-    - Total: ~4,600 parameters
-    - Recommended for: Quick iterations, <100 generations
+    - N shared hidden layers (hidden_size units each)
+    - 2 separate heads (hidden_size/2 units + output each)
 
-    Input: [batch, 52] feature vectors (see jax_strategic_agent.py for encoding)
+    Examples:
+    - depth=2, hidden=16: ~386 params (heuristic-driven, ultra-fast ES)
+    - depth=2, hidden=64: ~4,674 params (balanced capacity)
+    - depth=3, hidden=128: ~28,162 params (high capacity)
+
+    Input: [batch, 20] feature vectors (see jax_strategic_agent.py for encoding)
     Output: (scores, ship_fractions)
         - scores: [batch] attack priority scores (unbounded)
         - ship_fractions: [batch] fraction of ships to send (0.1-0.95)
     """
     hidden_size: int = 64
+    depth: int = 2  # Number of shared layers
 
     @nn.compact
     def __call__(self, pair_features) -> Tuple[jnp.ndarray, jnp.ndarray]:
         x = pair_features
 
-        # Shared feature extraction
-        x = nn.Dense(self.hidden_size)(x)
-        x = nn.relu(x)
-        x = nn.Dense(self.hidden_size)(x)
-        x = nn.relu(x)
+        # Shared feature extraction (configurable depth)
+        # Using Leaky ReLU to preserve negative temporal features (enemy predictions)
+        for i in range(self.depth):
+            x = nn.Dense(self.hidden_size)(x)
+            x = nn.leaky_relu(x, negative_slope=0.01)
 
         # HEAD 1: Score (target prioritization)
         score_head = nn.Dense(self.hidden_size // 2)(x)
-        score_head = nn.relu(score_head)
+        score_head = nn.leaky_relu(score_head, negative_slope=0.01)
         scores = nn.Dense(1)(score_head).squeeze(-1)
 
         # HEAD 2: Ship fraction (resource allocation)
         fraction_head = nn.Dense(self.hidden_size // 2)(x)
-        fraction_head = nn.relu(fraction_head)
+        fraction_head = nn.leaky_relu(fraction_head, negative_slope=0.01)
         ship_fractions = nn.Dense(1)(fraction_head)
         ship_fractions = nn.sigmoid(ship_fractions).squeeze(-1)
         ship_fractions = jnp.clip(ship_fractions, 0.1, 0.95)
@@ -72,10 +76,10 @@ class StrategicNetworkDualHeadDeep(nn.Module):
     Architecture:
     - 3 shared hidden layers (128→128→64 units)
     - 2 deeper heads (64→32→output each)
-    - Total: ~23,000 parameters
+    - Total: ~12,000 parameters (19 input features)
     - Recommended for: Extended training, 100+ generations
 
-    Input: [batch, 52] feature vectors
+    Input: [batch, 20] feature vectors
     Output: (scores, ship_fractions)
         - scores: [batch] attack priority scores (unbounded)
         - ship_fractions: [batch] fraction of ships to send (0.1-0.95)
@@ -87,25 +91,26 @@ class StrategicNetworkDualHeadDeep(nn.Module):
         x = pair_features
 
         # Deeper shared feature extraction
+        # Using Leaky ReLU to preserve negative temporal features
         x = nn.Dense(self.hidden_size)(x)
-        x = nn.relu(x)
+        x = nn.leaky_relu(x, negative_slope=0.01)
         x = nn.Dense(self.hidden_size)(x)
-        x = nn.relu(x)
+        x = nn.leaky_relu(x, negative_slope=0.01)
         x = nn.Dense(self.hidden_size // 2)(x)
-        x = nn.relu(x)
+        x = nn.leaky_relu(x, negative_slope=0.01)
 
         # HEAD 1: Score (deeper prioritization)
         score_head = nn.Dense(self.hidden_size // 2)(x)
-        score_head = nn.relu(score_head)
+        score_head = nn.leaky_relu(score_head, negative_slope=0.01)
         score_head = nn.Dense(self.hidden_size // 4)(score_head)
-        score_head = nn.relu(score_head)
+        score_head = nn.leaky_relu(score_head, negative_slope=0.01)
         scores = nn.Dense(1)(score_head).squeeze(-1)
 
         # HEAD 2: Ship fraction (deeper allocation)
         fraction_head = nn.Dense(self.hidden_size // 2)(x)
-        fraction_head = nn.relu(fraction_head)
+        fraction_head = nn.leaky_relu(fraction_head, negative_slope=0.01)
         fraction_head = nn.Dense(self.hidden_size // 4)(fraction_head)
-        fraction_head = nn.relu(fraction_head)
+        fraction_head = nn.leaky_relu(fraction_head, negative_slope=0.01)
         ship_fractions = nn.Dense(1)(fraction_head)
         ship_fractions = nn.sigmoid(ship_fractions).squeeze(-1)
         ship_fractions = jnp.clip(ship_fractions, 0.1, 0.95)
@@ -126,7 +131,7 @@ if __name__ == "__main__":
     print("-" * 80)
     key = random.PRNGKey(0)
     network = StrategicNetworkDualHead(hidden_size=64)
-    dummy_input = jnp.ones((10, 52))
+    dummy_input = jnp.ones((10, 20))
     params = network.init(key, dummy_input)
     param_count = sum(x.size for x in jax.tree_util.tree_leaves(params))
 

@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ESNext",
     "module": "ESNext",
-    "moduleResolution": "Node",
+    "moduleResolution": "Bundler",
     "lib": ["ESNext", "DOM"],
     "useDefineForClassFields": true,
     "strict": true,
@@ -16,10 +16,8 @@
     "noImplicitReturns": true,
     "skipLibCheck": true,
     "jsx": "react-jsx",
-    "types": ["vite/client"],
-    "baseUrl": ".",
     "paths": {
-      "@kaggle-environments/core": ["core/src/index.ts"]
+      "@kaggle-environments/core": ["./core/src/index.ts"]
     }
   }
 }

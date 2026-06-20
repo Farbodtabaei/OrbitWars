@@ -20,7 +20,11 @@ weights/
 
 # Training outputs
 replays/
+logs/
 *.html
+
+# Local archive (kept locally, not pushed)
+archive/
 
 # IDE
 .vscode/
@@ -38,3 +42,12 @@ Thumbs.db
 *.tmp
 tmp/
 temp/
+
+# Un-ignore the embedded kaggle-environments package: broad rules above (*.html,
+# replays/, .claude/) otherwise drop real vendored package files (skills, visualizer,
+# test fixtures) that must ship with the embedded environment. Negate them back in.
+!kaggle-environments/**/*.html
+!kaggle-environments/**/replays/
+!kaggle-environments/**/replays/**
+!kaggle-environments/.claude/
+!kaggle-environments/.claude/**

@@ -45,13 +45,14 @@ sys.path.insert(0, os.path.dirname(__file__))
 from jax_selfplay_trainer import SelfPlayESTrainer
 from jax_network import StrategicNetworkDualHead
 from replay_utils import generate_replay
+from precise_expansion_agent import generate_actions_precise_expansion
 
 
 class TrainingMonitor:
     """Monitors training progress and detects early stopping conditions"""
 
     def __init__(self,
-                 superhuman_threshold=0.95,  # Win rate vs starter to be "superhuman"
+                 superhuman_threshold=0.95,  # Win rate vs precise expansion to be "superhuman"
                  plateau_window=10,          # Generations to check for plateau
                  plateau_threshold=0.01):    # Max improvement to consider plateau
         self.superhuman_threshold = superhuman_threshold
@@ -70,7 +71,7 @@ class TrainingMonitor:
             'gen': gen,
             'mean_fitness': stats['mean_fitness'],
             'max_fitness': stats['max_fitness'],
-            'win_vs_starter': stats.get('win_rate_vs_starter', None)
+            'win_vs_precise': stats.get('win_rate_vs_precise', None)
         })
 
         # Track best
@@ -79,8 +80,8 @@ class TrainingMonitor:
             self.best_gen = gen
 
         # Check superhuman
-        if stats.get('win_rate_vs_starter') is not None:
-            if stats['win_rate_vs_starter'] >= self.superhuman_threshold:
+        if stats.get('win_rate_vs_precise') is not None:
+            if stats['win_rate_vs_precise'] >= self.superhuman_threshold:
                 self.superhuman_reached = True
 
     def check_plateau(self):
@@ -121,13 +122,13 @@ class TrainingMonitor:
         recent_5 = self.history[-5:]
         recent_trend = recent_5[-1]['mean_fitness'] - recent_5[0]['mean_fitness']
 
-        win_vs_starter = self.history[-1].get('win_vs_starter')
+        win_vs_precise = self.history[-1].get('win_vs_precise')
 
         if self.superhuman_reached:
             return "[OK] SUPERHUMAN! Agent is ready for competition!"
 
         if self.plateau_detected:
-            if win_vs_starter and win_vs_starter >= 0.90:
+            if win_vs_precise and win_vs_precise >= 0.90:
                 return "[OK] EXCELLENT! Strong agent, consider using for competition"
             else:
                 return "[WARN] PLATEAU: Try increasing --population or --pool-size"
@@ -153,8 +154,8 @@ class TrainingMonitor:
         report.append(f"Generations trained: {len(self.history)}")
         report.append(f"Latest win rate: {latest['mean_fitness']*100:.1f}%")
 
-        if latest['win_vs_starter'] is not None:
-            report.append(f"Win rate vs starter: {latest['win_vs_starter']*100:.1f}%")
+        if latest['win_vs_precise'] is not None:
+            report.append(f"Win rate vs precise expansion: {latest['win_vs_precise']*100:.1f}%")
 
         report.append(f"Best fitness achieved: {self.best_fitness:.3f} (Gen {self.best_gen})")
         report.append("")
@@ -188,18 +189,26 @@ def main():
                        help='Opponent pool size')
     parser.add_argument('--hidden', type=int, default=64,
                        help='Network hidden size')
+    parser.add_argument('--depth', type=int, default=2,
+                       help='Network depth (number of shared layers)')
     parser.add_argument('--lr', type=float, default=0.02,
                        help='Learning rate')
     parser.add_argument('--sigma', type=float, default=0.1,
                        help='ES noise stddev')
+    parser.add_argument('--adaptive-sigma', action='store_true',
+                       help='Enable adaptive sigma (auto-adjust exploration based on progress)')
+    parser.add_argument('--adaptive-lr', action='store_true',
+                       help='Enable adaptive learning rate (auto-adjust based on progress)')
     parser.add_argument('--mix-players', action='store_true',
                        help='Train on both 2-player and 4-player games (50/50 mix)')
     parser.add_argument('--resume', type=str, default=None,
                        help='Resume from checkpoint (path to .npy file)')
+    parser.add_argument('--restart-curriculum', action='store_true',
+                       help='When resuming, restart curriculum from gen 1 (warm start with pre-trained weights)')
     parser.add_argument('--monitor', action='store_true',
                        help='Enable smart monitoring with early stopping and recommendations')
     parser.add_argument('--superhuman-threshold', type=float, default=0.95,
-                       help='Win rate vs starter for superhuman (with --monitor)')
+                       help='Win rate vs precise expansion for superhuman (with --monitor)')
     parser.add_argument('--test', action='store_true',
                        help='Quick test mode (2 generations)')
     parser.add_argument('--seed', type=int, default=42,
@@ -231,13 +240,14 @@ def main():
     print(f'Chunk size: {args.chunk_size}')
     print(f'Opponent pool: {args.pool_size}')
     print(f'Hidden size: {args.hidden}')
+    print(f'Network depth: {args.depth} layers')
     print(f'Learning rate: {args.lr}')
     print(f'Sigma: {args.sigma}')
     print(f'Multi-player mix: {"Yes (50% 2p, 50% 4p)" if args.mix_players else "No (2p only)"}')
 
     if args.monitor:
         print(f'Smart monitoring: ENABLED')
-        print(f'Superhuman threshold: {args.superhuman_threshold*100:.0f}% win vs starter')
+        print(f'Superhuman threshold: {args.superhuman_threshold*100:.0f}% win vs precise expansion')
         print(f'Early stopping: ENABLED')
     else:
         print(f'Smart monitoring: DISABLED (use --monitor to enable)')
@@ -255,15 +265,16 @@ def main():
     trainer = SelfPlayESTrainer(
         network_class=StrategicNetworkDualHead,
         hidden_size=args.hidden,
+        network_depth=args.depth,
         population_size=args.population,
         sigma=args.sigma,
         learning_rate=args.lr,
         games_per_individual=args.games,
         chunk_size=args.chunk_size,
         pool_size=args.pool_size,
-        best_opponent_ratio=0.7,      # 70% against best champion
-        random_opponent_ratio=0.2,    # 20% against random from pool
-        starter_opponent_ratio=0.1,   # 10% against starter agent baseline
+        best_opponent_ratio=0.1,      # 10% against best champion
+        random_opponent_ratio=0.1,    # 10% against random from pool
+        precise_opponent_ratio=0.8,   # 80% against precise expansion (direct training)
         mix_2p_4p=args.mix_players    # Train on both 2p and 4p games
     )
 
@@ -284,16 +295,39 @@ def main():
     start_gen = 1
     if args.resume:
         print(f'\nResuming from checkpoint: {args.resume}')
-        trainer.load_params(args.resume)
 
-        # Try to extract generation number from filename
-        import re
-        match = re.search(r'gen(\d+)', args.resume)
-        if match:
-            start_gen = int(match.group(1)) + 1
-            print(f'Resuming from generation {start_gen}')
-        else:
-            print('Could not detect generation number, starting from 1')
+        # Try new checkpoint format first, fall back to old format
+        try:
+            loaded_gen = trainer.load_checkpoint(args.resume)
+
+            if args.restart_curriculum:
+                # Warm start: Use gen 670 weights but restart curriculum from gen 1
+                start_gen = 1
+                print(f'  [WARM START] Loaded gen {loaded_gen} weights, restarting curriculum from gen 1')
+                print(f'  - Curriculum will start at 40% precise, 40% random, 20% champion')
+                print(f'  - Agent has pre-trained knowledge but will re-learn with easier opponents')
+            else:
+                # Normal resume: Continue from next generation
+                start_gen = loaded_gen + 1
+                print(f'Resuming from generation {start_gen}')
+        except (ValueError, KeyError, AttributeError) as e:
+            # Old format (just weights, no opponent pool)
+            print(f'  [WARN] Loading old checkpoint format (no opponent pool)')
+            trainer.load_params(args.resume)
+
+            # Try to extract generation number from filename
+            import re
+            match = re.search(r'gen(\d+)', args.resume)
+            if match:
+                loaded_gen = int(match.group(1))
+                if args.restart_curriculum:
+                    start_gen = 1
+                    print(f'  [WARM START] Loaded gen {loaded_gen} weights, restarting curriculum from gen 1')
+                else:
+                    start_gen = loaded_gen + 1
+                    print(f'Resuming from generation {start_gen}')
+            else:
+                print('Could not detect generation number, starting from 1')
         print()
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -321,10 +355,26 @@ def main():
     stopped_early = False
     stop_reason = None
 
+    # Track best performance vs each opponent type (for milestone saving)
+    best_vs_precise = 0.0
+    best_vs_champion = 0.0
+    best_mean_fitness = 0.0
+
+    # Adaptive hyperparameters
+    current_sigma = args.sigma
+    current_lr = args.lr
+    stagnation_counter = 0  # Generations without improvement
+    last_best_fitness = 0.0
+
     for gen in range(start_gen, start_gen + args.generations):
         gen_start = time.time()
         total_gen = start_gen + args.generations - 1
         print(f'Generation {gen}/{total_gen}')
+
+        # Apply adaptive hyperparameters if enabled
+        if args.adaptive_sigma or args.adaptive_lr:
+            trainer.sigma = current_sigma
+            trainer.learning_rate = current_lr
 
         key, gen_key = random.split(key)
         stats = trainer.train_generation(gen_key, gen)
@@ -364,8 +414,8 @@ def main():
             print(f'  vs Best:    {stats["win_rate_vs_best"]*100:.1f}%')
         if stats.get('win_rate_vs_random') is not None:
             print(f'  vs Random:  {stats["win_rate_vs_random"]*100:.1f}%')
-        if stats.get('win_rate_vs_starter') is not None:
-            print(f'  vs Starter: {stats["win_rate_vs_starter"]*100:.1f}%')
+        if stats.get('win_rate_vs_precise') is not None:
+            print(f'  vs Precise: {stats["win_rate_vs_precise"]*100:.1f}%')
 
         # Check if global champion changed (only save best when passing multi-criteria)
         pool_stats = stats.get('opponent_pool_stats', {})
@@ -386,17 +436,105 @@ def main():
             np.save(best_gen_path, np.array(champion_params))
             print(f'  [SAVE] NEW GLOBAL BEST! Saved champion to {best_gen_path}')
 
+        # Milestone-based saving: Track best performance vs each opponent type
+        # This helps when agent doesn't pass multi-criteria but still improves
+        current_vs_precise = stats.get('win_rate_vs_precise', 0.0)
+        current_vs_champion = stats.get('win_rate_vs_best', 0.0)
+        current_mean_fitness = stats.get('mean_fitness', 0.0)
+
+        saved_milestone = False
+
+        # Save if new best vs precise expansion (every 5% improvement)
+        if current_vs_precise > best_vs_precise:
+            improvement = current_vs_precise - best_vs_precise
+            # Only save if improvement >= 5% OR first time reaching 80%+, 85%+, 90%+, 95%+
+            milestones = [0.80, 0.85, 0.90, 0.95, 0.98]
+            crossed_milestone = any(best_vs_precise < m <= current_vs_precise for m in milestones)
+
+            if improvement >= 0.05 or crossed_milestone:
+                best_vs_precise = current_vs_precise
+                milestone_path = f'../weights/jax/{mode_prefix}_best_vs_precise_{int(current_vs_precise*100)}.npy'
+                np.save(milestone_path, np.array(trainer.flat_params))
+                print(f'  [MILESTONE] Best vs precise: {current_vs_precise*100:.1f}% -> {milestone_path}')
+                saved_milestone = True
+
+        # Save if new best vs champion (every 3% improvement or crossing 60%, 65%, 70%)
+        if current_vs_champion > best_vs_champion:
+            improvement = current_vs_champion - best_vs_champion
+            milestones = [0.55, 0.60, 0.65, 0.70, 0.75]
+            crossed_milestone = any(best_vs_champion < m <= current_vs_champion for m in milestones)
+
+            if improvement >= 0.03 or crossed_milestone:
+                best_vs_champion = current_vs_champion
+                milestone_path = f'../weights/jax/{mode_prefix}_best_vs_champion_{int(current_vs_champion*100)}.npy'
+                np.save(milestone_path, np.array(trainer.flat_params))
+                print(f'  [MILESTONE] Best vs champion: {current_vs_champion*100:.1f}% -> {milestone_path}')
+                saved_milestone = True
+
+        # Save if new best mean fitness (every 5% improvement)
+        if current_mean_fitness > best_mean_fitness:
+            improvement = current_mean_fitness - best_mean_fitness
+            if improvement >= 0.05:
+                best_mean_fitness = current_mean_fitness
+                milestone_path = f'../weights/jax/{mode_prefix}_best_mean_fitness_{int(current_mean_fitness*100)}.npy'
+                np.save(milestone_path, np.array(trainer.flat_params))
+                print(f'  [MILESTONE] Best mean fitness: {current_mean_fitness*100:.1f}% -> {milestone_path}')
+                saved_milestone = True
+
+        # Adaptive hyperparameter adjustment
+        if args.adaptive_sigma or args.adaptive_lr:
+            # Track stagnation (no improvement in best fitness)
+            if current_mean_fitness > last_best_fitness + 0.01:  # Improved by >1%
+                stagnation_counter = 0
+                last_best_fitness = current_mean_fitness
+            else:
+                stagnation_counter += 1
+
+            # Adaptive Sigma (exploration vs exploitation)
+            if args.adaptive_sigma:
+                if stagnation_counter >= 5:
+                    # Stuck for 5+ gens → increase exploration
+                    old_sigma = current_sigma
+                    current_sigma = min(0.5, current_sigma * 1.2)
+                    if current_sigma != old_sigma:
+                        print(f'  [ADAPTIVE] Sigma increased: {old_sigma:.4f} -> {current_sigma:.4f} (stuck for {stagnation_counter} gens)')
+                elif stagnation_counter == 0 and current_sigma > args.sigma * 0.5:
+                    # Just improved → decrease exploration (exploit)
+                    old_sigma = current_sigma
+                    current_sigma = max(args.sigma * 0.5, current_sigma * 0.9)
+                    if current_sigma != old_sigma:
+                        print(f'  [ADAPTIVE] Sigma decreased: {old_sigma:.4f} -> {current_sigma:.4f} (exploiting improvement)')
+
+            # Adaptive Learning Rate
+            if args.adaptive_lr:
+                if stagnation_counter >= 5:
+                    # Stuck → try smaller steps
+                    old_lr = current_lr
+                    current_lr = max(0.001, current_lr * 0.8)
+                    if current_lr != old_lr:
+                        print(f'  [ADAPTIVE] LR decreased: {old_lr:.4f} -> {current_lr:.4f} (stuck for {stagnation_counter} gens)')
+                elif stagnation_counter == 0 and current_lr < args.lr:
+                    # Improving → restore original LR
+                    old_lr = current_lr
+                    current_lr = min(args.lr, current_lr * 1.1)
+                    if current_lr != old_lr:
+                        print(f'  [ADAPTIVE] LR increased: {old_lr:.4f} -> {current_lr:.4f} (progress detected)')
+
         # Show monitoring recommendation every 5 generations
         if monitor and gen % 5 == 0:
             print(f'  [STATUS] {monitor.get_recommendation()}')
 
+        # Visual separator if milestone was saved
+        if saved_milestone:
+            print('  ' + '-'*60)
+
         print()
 
-        # Save checkpoint every 5 generations
+        # Save checkpoint every 5 generations (with opponent pool)
         if gen % 5 == 0 or gen == total_gen:
             checkpoint_path = f'../weights/jax/{mode_prefix}_gen{gen}.npy'
-            np.save(checkpoint_path, np.array(trainer.flat_params))
-            print(f'  Checkpoint saved: {checkpoint_path}\n')
+            trainer.save_checkpoint(checkpoint_path, gen)
+            print()
 
         # Save replay if requested
         if args.save_replay_every > 0 and (gen % args.save_replay_every == 0 or gen == total_gen):
@@ -411,11 +549,12 @@ def main():
                     max_steps=500,
                     output_file=replay_file,
                     use_policy_for_player=0,
-                    metadata={'generation': gen, 'training': True}
+                    metadata={'generation': gen, 'training': True},
+                    opponent_policy=generate_actions_precise_expansion  # precise (simple removed)
                 )
-                winner = "Policy" if scores[0] > scores[1] else "Simple"
+                winner = "Policy" if scores[0] > scores[1] else "Precise"
                 print(f'  Replay saved: {replay_file}')
-                print(f'  Game result: Policy={scores[0]} | Simple={scores[1]} | Winner={winner} ({steps} steps)\n')
+                print(f'  Game result: Policy={scores[0]} | Precise={scores[1]} | Winner={winner} ({steps} steps)\n')
             except Exception as e:
                 print(f'  [WARN] Replay generation failed: {e}\n')
 
@@ -435,9 +574,10 @@ def main():
                 stop_reason = reason
                 break
 
-    # Final save
+    # Final save (with opponent pool)
+    final_gen = start_gen + len(training_log['generations']) - 1
     final_path = f'../weights/jax/{mode_prefix}_final_{timestamp}.npy'
-    np.save(final_path, np.array(trainer.flat_params))
+    trainer.save_checkpoint(final_path, final_gen)
 
     total_time = time.time() - total_start
 
@@ -490,8 +630,8 @@ def main():
                 print(f'\n   Evaluation scores:')
                 if eval_res.get('h2h') is not None:
                     print(f'     Head-to-head: {eval_res["h2h"]*100:.1f}%')
-                if eval_res.get('starter') is not None:
-                    print(f'     vs Starter: {eval_res["starter"]*100:.1f}%')
+                if eval_res.get('precise') is not None:
+                    print(f'     vs Precise expansion: {eval_res["precise"]*100:.1f}%')
                 if eval_res.get('random') is not None:
                     print(f'     vs Random pool: {eval_res["random"]*100:.1f}%')
         else:

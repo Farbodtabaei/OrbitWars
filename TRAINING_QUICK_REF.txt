@@ -1,0 +1,127 @@
+╔═══════════════════════════════════════════════════════════════════════════╗
+║           OrbitWars JAX Training - WSL GPU Quick Reference                ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+
+📍 LOCATION:
+   cd ~/OrbitWars/jax-training
+
+🚀 QUICK START (RECOMMENDED):
+   ./train_wsl_gpu.sh short
+
+   This runs 50 generations (~30-45 min) with:
+   - Population: 50
+   - Games per individual: 10
+   - Replay saved every 10 generations
+   - Smart monitoring enabled
+
+───────────────────────────────────────────────────────────────────────────
+
+🎯 TRAINING MODES:
+
+1. Test GPU Setup (2 minutes):
+   ./train_wsl_gpu.sh quick
+
+2. Short Training (30-45 min):
+   ./train_wsl_gpu.sh short
+
+3. Full Training (2-3 hours):
+   ./train_wsl_gpu.sh full
+
+4. Extended Multi-Player (4-6 hours):
+   ./train_wsl_gpu.sh extended
+
+───────────────────────────────────────────────────────────────────────────
+
+🛠️  MANUAL COMMAND (for custom settings):
+
+python train_selfplay.py \
+    --generations 200 \
+    --population 100 \
+    --games 10 \
+    --chunk-size 100 \
+    --save-replay-every 20 \
+    --replay-dir /kaggle/working/replays \
+    --monitor
+
+───────────────────────────────────────────────────────────────────────────
+
+⚙️  KEY PARAMETERS:
+
+--generations N       Number of training generations
+--population N        Population size (50-100 recommended)
+--games N            Games per evaluation (10-12 recommended)
+--chunk-size N       GPU batch size (≥ population)
+--monitor            Enable smart monitoring & early stopping
+--save-replay-every N Save replay every N generations
+--mix-players        Train on 2p+4p games (advanced)
+--resume PATH        Resume from checkpoint
+
+───────────────────────────────────────────────────────────────────────────
+
+📁 OUTPUT LOCATIONS:
+
+Weights:     ../weights/jax/selfplay_*.npy
+Best model:  ../weights/jax/selfplay_best.npy
+Training log: ../logs/jax/selfplay_training_*.json
+Replays:     /kaggle/working/replays/
+
+───────────────────────────────────────────────────────────────────────────
+
+📊 MONITORING DURING TRAINING:
+
+Watch for:
+- "Win rate" should increase over generations
+- "[SUCCESS]" means good progress
+- "[WARN] PLATEAU" means training stalled
+- "vs Starter: 90%+" means strong agent
+
+Early stopping triggers:
+- Win rate vs starter ≥ 95% (superhuman!)
+- No improvement for 10 generations
+
+───────────────────────────────────────────────────────────────────────────
+
+💾 COPY RESULTS TO WINDOWS (after training):
+
+# Copy best weights
+cp ../weights/jax/selfplay_best.npy /mnt/f/OrbitWars/weights/jax/
+
+# Copy all checkpoints
+cp ../weights/jax/selfplay_gen*.npy /mnt/f/OrbitWars/weights/jax/
+
+# Copy replays for viewing
+cp -r /kaggle/working/replays/* /mnt/f/OrbitWars/replays/
+
+───────────────────────────────────────────────────────────────────────────
+
+🎬 VIEW REPLAYS:
+
+1. In Windows, open: F:\OrbitWars\replays\viewer_standalone\index.html
+2. Click "Load Replay"
+3. Select replay from F:\OrbitWars\replays\
+
+───────────────────────────────────────────────────────────────────────────
+
+✅ VERIFY GPU IS WORKING:
+
+python -c "import jax; print(jax.devices())"
+
+Should show: [cuda(id=0)] or similar GPU device
+
+───────────────────────────────────────────────────────────────────────────
+
+🔧 TROUBLESHOOTING:
+
+GPU not found:
+- Check CUDA: nvidia-smi
+- Reinstall JAX: pip install --upgrade "jax[cuda12]"
+
+Training too slow:
+- Increase --chunk-size to match GPU memory
+- Reduce --population or --games
+
+Out of memory:
+- Reduce --chunk-size
+- Reduce --population
+
+╚═══════════════════════════════════════════════════════════════════════════╝

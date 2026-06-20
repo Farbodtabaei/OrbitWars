@@ -97,7 +97,7 @@ def simple_expansion_agent(state, player_id):
 
 def generate_replay(params, network, seed=42, num_agents=2, max_steps=500,
                    output_file='replay.json', use_policy_for_player=0,
-                   metadata=None):
+                   metadata=None, opponent_policy=None):
     """Generate a replay file showing policy vs simple agent.
 
     Args:
@@ -139,8 +139,11 @@ def generate_replay(params, network, seed=42, num_agents=2, max_steps=500,
                 # Use neural network policy
                 player_actions = generate_actions_from_dual_network(params, network, state, player_id)
             else:
-                # Use simple agent
-                player_actions = simple_expansion_agent(state, player_id)
+                # Use opponent policy (default to simple agent)
+                if opponent_policy is not None:
+                    player_actions = opponent_policy(state, player_id)
+                else:
+                    player_actions = simple_expansion_agent(state, player_id)
 
             step_actions.append(player_actions)
 
@@ -151,8 +154,9 @@ def generate_replay(params, network, seed=42, num_agents=2, max_steps=500,
         actions = jnp.stack(step_actions)
         all_actions.append(actions)
 
-        # Step game (with comet spawning)
-        state, terminated, rewards = jax_impl.step_game(state, actions, episode_seed=seed)
+        # Step game (temporarily without comets to match training)
+        # TODO: Training should have comets! But for now, test without to verify this is the issue
+        state, terminated, rewards = jax_impl.step_game_jit_only(state, actions)
         all_states.append(state)
 
     # Convert to Kaggle replay format

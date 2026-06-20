@@ -48,16 +48,17 @@ STATIC_NUM_AGENTS = 4  # Change to 2 for 2-player only training
 
 class GameState(NamedTuple):
     """Complete game state - all arrays are fixed size for JIT compatibility"""
-    # Planets: [MAX_PLANETS, 7] = [id, owner, y, x, radius, ships, production]
-    # NOTE: Y comes BEFORE X to match Kaggle source implementation!
+    # Planets: [MAX_PLANETS, 7] = [id, owner, x, y, radius, ships, production]
+    # NOTE: Standard [X, Y] coordinate order matching Kaggle
     planets: jnp.ndarray
     planet_mask: jnp.ndarray  # [MAX_PLANETS] bool
 
     # Initial planets (for rotation computation)
     initial_planets: jnp.ndarray  # [MAX_PLANETS, 7]
 
-    # Fleets: [MAX_FLEETS, 7] = [id, owner, y, x, angle, from_planet_id, ships]
-    # NOTE: Kaggle uses swapped [Y, X] coordinate order (not standard [X, Y])
+    # Fleets: [MAX_FLEETS, 7] = [id, owner, Y, X, angle, from_planet_id, ships]
+    # NOTE: Due to Kaggle's backwards formula (start_x=Y+cos, start_y=X+sin),
+    # fleets use [Y, X] format even though planets use [X, Y]!
     fleets: jnp.ndarray
     fleet_mask: jnp.ndarray  # [MAX_FLEETS] bool
 
@@ -185,6 +186,8 @@ def generate_planets_numpy_with_rng(rng, num_groups_target: int = None):
 
         ships = min(rng.randint(5, 99), rng.randint(5, 99))
 
+        # Store as [id, owner, Y, X, ...] matching Kaggle's raw format
+        # This keeps internal consistency: both planets and fleets use [Y, X]
         temp_planets = [
             [id_counter, -1, y, x, r, ships, prod],
             [id_counter + 1, -1, BOARD_SIZE - x, y, r, ships, prod],
@@ -230,6 +233,8 @@ def generate_planets_numpy_with_rng(rng, num_groups_target: int = None):
                 continue
 
         ships = rng.randint(5, 30)
+        # Store as [id, owner, Y, X, ...] matching Kaggle's raw format
+        # This keeps internal consistency: both planets and fleets use [Y, X]
         temp_planets = [
             [id_counter, -1, y, x, r, ships, prod],
             [id_counter + 1, -1, BOARD_SIZE - x, y, r, ships, prod],
@@ -874,21 +879,20 @@ def process_fleet_launches(state: GameState, actions: jnp.ndarray) -> GameState:
             free_idx = jnp.argmax(~fleet_mask_in).astype(jnp.int32)
             planet = planets[planet_idx]
 
-            # Planet is [id, owner, y, x, radius, ...], so planet[2]=y, planet[3]=x
-            # Kaggle uses unusual formulas due to [Y,X] storage:
-            #   start_x stores the Y-coordinate: Y_pos + cos(angle) * radius
-            #   start_y stores the X-coordinate: X_pos + sin(angle) * radius
-            # Variable names are swapped to match Kaggle's [Y,X] storage format
+            # Planet is [id, owner, Y, X, radius, ...], matching Kaggle
+            # Kaggle formula: start_x = planet[2] + cos, start_y = planet[3] + sin
+            # Since planet[2]=Y, planet[3]=X:
+            #   start_x = Y + cos (backwards variable name!)
+            #   start_y = X + sin (backwards variable name!)
             start_x = planet[2] + jnp.cos(angle) * (planet[4] + 0.1)
             start_y = planet[3] + jnp.sin(angle) * (planet[4] + 0.1)
 
-            # Fleet is stored as [id, owner, y, x, angle, from, ships] (Kaggle format)
-            # Remember: start_x contains Y value, start_y contains X value (Kaggle naming)
+            # Fleet stored as [id, owner, Y, X, angle, from, ships] (matching planets)
             new_fleet = jnp.array([
                 next_id.astype(jnp.float32),
                 player_id,
-                start_x,  # Y coordinate (variable misleadingly named start_x)
-                start_y,  # X coordinate (variable misleadingly named start_y)
+                start_x,  # Y coordinate (var name is misleading)
+                start_y,  # X coordinate (var name is misleading)
                 angle,
                 from_id,
                 ships_count
@@ -1185,7 +1189,35 @@ def check_termination(state: GameState) -> Tuple[jnp.ndarray, jnp.ndarray]:
     scores = jax.vmap(compute_score)(jnp.arange(STATIC_NUM_AGENTS))
     max_score = jnp.max(scores)
 
-    rewards = jnp.where((scores == max_score) & (max_score > 0), 1.0, -1.0)
+    # Dense reward shaping: Ratio-based advantage
+    # Provides stronger gradient signal in early game (expansion race)
+    def compute_dense_reward(player_id):
+        my_ships = scores[player_id]
+        # Enemy ships = all other players combined
+        enemy_ships = jnp.sum(scores) - my_ships
+
+        # Ratio-based reward emphasizes relative advantage
+        # ratio = 2.0 means we have 2x enemy ships (good!)
+        # ratio = 0.5 means enemy has 2x our ships (bad!)
+        ratio = my_ships / jnp.maximum(enemy_ships, 1.0)
+
+        # Map ratio to [-1, 1] using tanh(log(ratio))
+        # ratio < 0.5 → negative, ratio = 1.0 → 0, ratio > 2.0 → positive
+        # Symmetric on log scale: 2:1 ahead = +0.60, 1:2 behind = -0.60
+        # This gives strong signal even when absolute numbers are small
+        reward = jnp.tanh(jnp.log(ratio))
+
+        return reward
+
+    # Compute dense rewards for all players
+    dense_rewards = jax.vmap(compute_dense_reward)(jnp.arange(STATIC_NUM_AGENTS))
+
+    # At termination, add big bonus for winner
+    is_winner = (scores == max_score) & (max_score > 0)
+    terminal_bonus = jnp.where(is_winner, 10.0, 0.0)  # Big win bonus
+
+    # Final reward = dense (every step) + terminal bonus (only at end)
+    rewards = jnp.where(terminated, dense_rewards + terminal_bonus, dense_rewards)
 
     return terminated, rewards
 

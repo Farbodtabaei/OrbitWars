@@ -1,879 +1,328 @@
 """
-Orbit Wars - Strategic Neural Network Agent
-Hybrid: NN for strategy, adaptive physics for execution
+Kaggle Orbit Wars Agent - Championship Submission
 
-Performance:
-- 90% vs tactical_agent_v6_adaptive
-- 100% vs economic_agent
-- 95% overall
+CRITICAL COORDINATE FIX:
+- Kaggle uses: [id, owner, X, Y, radius, ships, production]
+- JAX training uses: [id, owner, Y, X, radius, ships, production]
+- We need to convert Kaggle format → JAX format before using our functions
 """
-import torch
-import torch.nn as nn
-import numpy as np
-import math
+import sys
 import os
 
-
-# ============================================================================
-# ADAPTIVE PHYSICS ENGINE
-# ============================================================================
-
-BOARD_SIZE = 100.0
-CENTER = BOARD_SIZE / 2.0
-MAX_FLEET_SPEED = 6.0
-ROTATION_RADIUS_LIMIT = 50.0
-SUN_RADIUS = 5.0
-
-
-def calculate_fleet_speed(ships):
-    """Fleet speed formula from competition"""
-    if ships <= 0:
-        return 1.0
-    speed = 1.0 + (MAX_FLEET_SPEED - 1.0) * (math.log(ships) / math.log(1000)) ** 1.5
-    return min(speed, MAX_FLEET_SPEED)
-
-
-def check_trajectory_sun_collision(source_x, source_y, target_x, target_y, fleet_speed):
-    """Check if fleet trajectory passes too close to sun"""
-    dx = target_x - source_x
-    dy = target_y - source_y
-
-    if dx == 0 and dy == 0:
-        return False
-
-    fx = CENTER - source_x
-    fy = CENTER - source_y
-
-    t = (fx * dx + fy * dy) / (dx * dx + dy * dy)
-
-    if t < 0 or t > 1:
-        return False
-
-    closest_x = source_x + t * dx
-    closest_y = source_y + t * dy
-
-    dist_to_sun = math.sqrt((closest_x - CENTER)**2 + (closest_y - CENTER)**2)
-
-    return dist_to_sun < SUN_RADIUS + 5
-
-
-def is_planet_static(planet):
-    """Check if planet is static (doesn't orbit)"""
-    x, y = planet[2], planet[3]
-    radius = planet[4]
-    dx = x - CENTER
-    dy = y - CENTER
-    orbital_radius = math.sqrt(dx * dx + dy * dy)
-    return orbital_radius + radius >= ROTATION_RADIUS_LIMIT
-
-
-def predict_comet_position(planet_id, comets, current_path_indices, time_steps):
-    """Predict comet position at future time"""
-    for group_idx, group in enumerate(comets):
-        if planet_id in group['planet_ids']:
-            planet_index = group['planet_ids'].index(planet_id)
-            path = group['paths'][planet_index]
-            current_path_index = current_path_indices[group_idx]
-
-            future_index = current_path_index + round(time_steps)
-
-            if future_index >= len(path):
-                return path[-1][0], path[-1][1]
-
-            return path[future_index][0], path[future_index][1]
-
-    return None
-
-
-def predict_planet_position(planet, initial_planet, angular_velocity, time_steps):
-    """Predict planet position after time_steps"""
-    x, y = planet[2], planet[3]
-
-    if is_planet_static(planet):
-        return x, y
-
-    initial_x, initial_y = initial_planet[2], initial_planet[3]
-    dx_initial = initial_x - CENTER
-    dy_initial = initial_y - CENTER
-    orbital_radius = math.sqrt(dx_initial * dx_initial + dy_initial * dy_initial)
-    initial_angle = math.atan2(dy_initial, dx_initial)
-
-    dx_current = x - CENTER
-    dy_current = y - CENTER
-    current_angle = math.atan2(dy_current, dx_current)
-
-    future_angle = current_angle + angular_velocity * time_steps
-    future_x = CENTER + orbital_radius * math.cos(future_angle)
-    future_y = CENTER + orbital_radius * math.sin(future_angle)
-
-    return future_x, future_y
-
-
-def check_comet_collision(source_x, source_y, target_x, target_y, fleet_speed,
-                         comets, current_path_indices, comet_planet_ids):
-    """Check if fleet trajectory intersects with any comet"""
-    dx = target_x - source_x
-    dy = target_y - source_y
-    distance = math.sqrt(dx * dx + dy * dy)
-
-    if distance < 0.01:
-        return False, None
-
-    travel_time = distance / fleet_speed
-    num_steps = int(travel_time) + 2
-
-    for step in range(num_steps):
-        t = min(step / travel_time, 1.0) if travel_time > 0 else 1.0
-        fleet_x = source_x + dx * t
-        fleet_y = source_y + dy * t
-
-        for comet_id in comet_planet_ids:
-            comet_pos = predict_comet_position(comet_id, comets, current_path_indices, step)
-            if comet_pos:
-                comet_x, comet_y = comet_pos
-                dist = math.sqrt((fleet_x - comet_x)**2 + (fleet_y - comet_y)**2)
-
-                if dist < 5.0:
-                    return True, comet_id
-
-    return False, None
-
-
-def calculate_perfect_interception(source_planet, target_planet, initial_source, initial_target,
-                                   ships, angular_velocity, comets, current_path_indices,
-                                   comet_planet_ids):
-    """Calculate perfect interception"""
-    source_x = source_planet[2]
-    source_y = source_planet[3]
-
-    fleet_speed = calculate_fleet_speed(ships)
-
-    target_x = target_planet[2]
-    target_y = target_planet[3]
-    target_is_static = is_planet_static(target_planet)
-
-    if target_is_static:
-        if check_trajectory_sun_collision(source_x, source_y, target_x, target_y, fleet_speed):
-            return None
-
-        if (target_x < 0 or target_x > BOARD_SIZE or
-            target_y < 0 or target_y > BOARD_SIZE):
-            return None
-
-        dx = target_x - source_x
-        dy = target_y - source_y
-        distance = math.sqrt(dx * dx + dy * dy)
-
-        if distance < 0.01:
-            return None
-
-        angle = math.atan2(dy, dx)
-        travel_time = distance / fleet_speed
-
-        collision, comet_id = check_comet_collision(
-            source_x, source_y, target_x, target_y, fleet_speed,
-            comets, current_path_indices, comet_planet_ids
-        )
-
-        return angle, travel_time, collision
-
-    dx = target_x - source_x
-    dy = target_y - source_y
-    travel_time = math.sqrt(dx * dx + dy * dy) / fleet_speed
-
-    max_iterations = 50
-    tolerance = 0.01
-
-    for iteration in range(max_iterations):
-        future_x, future_y = predict_planet_position(
-            target_planet, initial_target, angular_velocity, travel_time
-        )
-
-        dx = future_x - source_x
-        dy = future_y - source_y
-        distance = math.sqrt(dx * dx + dy * dy)
-
-        if distance < 0.01:
-            return None
-
-        new_travel_time = distance / fleet_speed
-
-        if abs(new_travel_time - travel_time) < tolerance:
-            if check_trajectory_sun_collision(source_x, source_y, future_x, future_y, fleet_speed):
-                return None
-
-            if (future_x < 0 or future_x > BOARD_SIZE or
-                future_y < 0 or future_y > BOARD_SIZE):
-                return None
-
-            angle = math.atan2(dy, dx)
-
-            collision, comet_id = check_comet_collision(
-                source_x, source_y, future_x, future_y, fleet_speed,
-                comets, current_path_indices, comet_planet_ids
-            )
-
-            return angle, new_travel_time, collision
-
-        travel_time = new_travel_time
-
-    return None
-
-
-def find_safe_fleet_size_adaptive(source_planet, target_planet, initial_source, initial_target,
-                                  desired_ships, max_ships, angular_velocity, comets,
-                                  current_path_indices, comet_planet_ids):
-    """
-    ADAPTIVE fleet sizing - tries to send exactly what's needed
-
-    Args:
-        desired_ships: How many ships we want to send (e.g., min needed to capture)
-        max_ships: Maximum ships available at source
-
-    Returns:
-        (angle, travel_time, ships) or None
-    """
-    # Try desired amount first (game allows any amount > 0)
-    if desired_ships >= 1 and desired_ships <= max_ships:
-        result = calculate_perfect_interception(
-            source_planet, target_planet, initial_source, initial_target,
-            desired_ships, angular_velocity, comets, current_path_indices, comet_planet_ids
-        )
-
-        if result is not None:
-            angle, travel_time, collision = result
-            if not collision:
-                return angle, travel_time, desired_ships
-
-    # If desired amount has comet collision or too small, try alternatives
-    # Try variations around desired amount
-    variations = []
-
-    # Try slightly more than desired
-    for factor in [1.1, 1.2, 1.3, 1.5]:
-        ships = int(desired_ships * factor)
-        if 1 <= ships <= max_ships and ships not in variations:
-            variations.append(ships)
-
-    # Try slightly less than desired (if desired was aggressive)
-    for factor in [0.9, 0.8, 0.7]:
-        ships = int(desired_ships * factor)
-        if 1 <= ships <= max_ships and ships not in variations:
-            variations.append(ships)
-
-    # Try some fixed amounts (including very small fleets)
-    for ships in [1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 50]:
-        if 1 <= ships <= max_ships and ships not in variations:
-            variations.append(ships)
-
-    # Try variations
-    for ships in variations:
-        result = calculate_perfect_interception(
-            source_planet, target_planet, initial_source, initial_target,
-            ships, angular_velocity, comets, current_path_indices, comet_planet_ids
-        )
-
-        if result is not None:
-            angle, travel_time, collision = result
-            if not collision:
-                return angle, travel_time, ships
-
-    return None
-
-
-# Backward compatibility: keep old function signature
-def find_safe_fleet_size(source_planet, target_planet, initial_source, initial_target,
-                        max_ships, angular_velocity, comets, current_path_indices,
-                        comet_planet_ids):
-    """
-    Old interface - uses 50% as desired amount for compatibility
-    """
-    desired_ships = max(1, max_ships // 2)
-    return find_safe_fleet_size_adaptive(
-        source_planet, target_planet, initial_source, initial_target,
-        desired_ships, max_ships, angular_velocity, comets,
-        current_path_indices, comet_planet_ids
-    )
-
-
-
-
-# ============================================================================
-# FLEET TIMING UTILITIES
-# ============================================================================
-
-MAX_FLEET_SPEED = 6.0  # From orbit_wars.json
-
-
-def analyze_incoming_fleets_with_timing(source_planet, target_planet, fleets, player_id):
-    """
-    Calculate enemy/ally ships incoming to target, considering arrival timing
-
-    Only counts fleets that will arrive BEFORE or WITH our fleet from source
-
-    Args:
-        source_planet: Where we're sending from
-        target_planet: Where we're attacking
-        fleets: All current fleets in game
-        player_id: Our player ID
-
-    Returns:
-        (enemy_incoming, ally_incoming): Ships arriving before/with us
-    """
-    target_x, target_y = target_planet[2], target_planet[3]
-    source_x, source_y = source_planet[2], source_planet[3]
-
-    # Calculate when OUR fleet will arrive
-    dx = target_x - source_x
-    dy = target_y - source_y
-    our_distance = math.sqrt(dx*dx + dy*dy)
-    our_arrival_time = our_distance / MAX_FLEET_SPEED
-
-    enemy_incoming = 0
-    ally_incoming = 0
-
-    # Check each fleet
-    for fleet in fleets:
-        fleet_owner = fleet[0]
-        fleet_ships = fleet[1]
-        fleet_x, fleet_y = fleet[2], fleet[3]
-        fleet_angle = fleet[4]
-
-        # Calculate distance from fleet to target
-        dx = target_x - fleet_x
-        dy = target_y - fleet_y
-        fleet_distance = math.sqrt(dx*dx + dy*dy)
-
-        if fleet_distance < 1:
-            continue
-
-        # Check if fleet is heading toward target
-        target_angle = math.atan2(dy, dx)
-        angle_diff = abs(target_angle - fleet_angle)
-        if angle_diff > math.pi:
-            angle_diff = 2 * math.pi - angle_diff
-
-        if angle_diff < 0.26:  # Fleet heading to target
-            # Calculate when THIS fleet arrives
-            fleet_arrival_time = fleet_distance / MAX_FLEET_SPEED
-
-            # Only count if arrives before us (with 1-step tolerance for simultaneous)
-            if fleet_arrival_time <= our_arrival_time + 1.0:
-                if fleet_owner == player_id:
-                    ally_incoming += fleet_ships
-                else:
-                    enemy_incoming += fleet_ships
-
-    return enemy_incoming, ally_incoming
-
-
-def calculate_minimum_ships_needed(source_planet, target_planet, fleets, player_id):
-    """
-    Calculate minimum ships needed to capture target
-
-    Considers:
-    - Target's current defenders
-    - Enemy fleets arriving before/with us
-    - Ally fleets arriving before/with us
-    - Small safety margin (+3)
-    """
-    enemy_incoming, ally_incoming = analyze_incoming_fleets_with_timing(
-        source_planet, target_planet, fleets, player_id
-    )
-
-    target_ships = target_planet[5]
-
-    # If ally fleet already overwhelming, don't send more
-    if ally_incoming > target_ships + enemy_incoming + 10:
-        return 999999
-
-    # Calculate minimum: defenders + enemy reinforcements - our reinforcements + margin
-    needed = target_ships + enemy_incoming - ally_incoming + 3
-    return max(1, int(needed))
-
-
-
-# ============================================================================
-# STRATEGIC NEURAL NETWORK
-# ============================================================================
-
-BOARD_SIZE = 100.0
-CENTER = BOARD_SIZE / 2.0
-MAX_FLEET_SPEED = 6.0  # From orbit_wars.json: shipSpeed default
-EPISODE_STEPS = 500  # From orbit_wars.json: episodeSteps default
-
-
-class StrategicNetwork(nn.Module):
-    """
-    Scores each valid (source, target) pair with precise fleet dynamics
-
-    Input: 46 features
-        - Source planet [9]
-        - Target planet [9]
-        - Global state [5]
-        - Relative features [5]
-        - Fleet dynamics [18]
-    Output: Score for this attack decision
-    """
-
-    def __init__(self, hidden_size=64, verbose=True):
-        super().__init__()
-
-        total_input = 46
-
-        self.scorer = nn.Sequential(
-            nn.Linear(total_input, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, 1)
-        )
-
-        if verbose:
-            total_params = sum(p.numel() for p in self.parameters())
-            print(f"StrategicNetwork initialized: {total_params:,} parameters")
-
-    def forward(self, pair_features):
-        batch_size, num_pairs, feature_dim = pair_features.shape
-        scores = self.scorer(pair_features)
-        scores = scores.squeeze(-1)
-        return scores
-
-
-def get_travel_time(source_planet, target_planet, ships):
-    """
-    Calculate exact travel time from source to target
-
-    Uses the same physics as the game engine:
-    - distance / fleet_speed
-    - fleet_speed depends on ship count
-    """
-    src_x, src_y = source_planet[2], source_planet[3]
-    tgt_x, tgt_y = target_planet[2], target_planet[3]
-
-    dx = tgt_x - src_x
-    dy = tgt_y - src_y
-    distance = math.sqrt(dx * dx + dy * dy)
-
-    if distance < 0.01:
-        return 0
-
-    fleet_speed = calculate_fleet_speed(ships)
-    return distance / fleet_speed
-
-
-def analyze_fleets_for_pair(source_planet, target_planet, fleets, player_id):
-    """
-    Analyze in-flight fleets relevant to this (source, target) pair
-
-    Fleet structure from orbit_wars.py:
-    [id, owner, x, y, angle, from_planet_id, ships]
-     0   1     2  3  4      5              6
-
-    Returns: 18 features
-    """
-    source_id = source_planet[0]
-    source_x, source_y = source_planet[2], source_planet[3]
-    target_x, target_y = target_planet[2], target_planet[3]
-
-    # Initialize counters
-    ally_to_target_ships = 0
-    enemy_to_target_ships = 0
-    ally_to_source_ships = 0
-    enemy_to_source_ships = 0
-    ally_from_source_ships = 0
-
-    ally_to_target_min_eta = float('inf')
-    enemy_to_target_min_eta = float('inf')
-    ally_to_source_min_eta = float('inf')
-    enemy_to_source_min_eta = float('inf')
-
-    # Analyze each fleet
-    for fleet in fleets:
-        owner = fleet[1]
-        fleet_x, fleet_y = fleet[2], fleet[3]
-        angle = fleet[4]
-        from_planet_id = fleet[5]
-        ships = fleet[6]
-
-        is_ally = (owner == player_id)
-
-        # Check if fleet is heading toward target planet
-        dx_target = target_x - fleet_x
-        dy_target = target_y - fleet_y
-        dot_target = dx_target * math.cos(angle) + dy_target * math.sin(angle)
-
-        if dot_target > 0:  # Target is ahead
-            angle_to_target = math.atan2(dy_target, dx_target)
-            angular_diff_target = abs(angle_to_target - angle)
-            if angular_diff_target > math.pi:
-                angular_diff_target = 2 * math.pi - angular_diff_target
-
-            if angular_diff_target < 0.26:  # Within 15 degrees
-                distance_target = math.sqrt(dx_target**2 + dy_target**2)
-                fleet_speed = calculate_fleet_speed(ships)
-                eta_target = distance_target / fleet_speed if fleet_speed > 0 else float('inf')
-
-                if is_ally:
-                    ally_to_target_ships += ships
-                    ally_to_target_min_eta = min(ally_to_target_min_eta, eta_target)
-                else:
-                    enemy_to_target_ships += ships
-                    enemy_to_target_min_eta = min(enemy_to_target_min_eta, eta_target)
-
-        # Check if fleet is heading toward source planet
-        dx_source = source_x - fleet_x
-        dy_source = source_y - fleet_y
-        dot_source = dx_source * math.cos(angle) + dy_source * math.sin(angle)
-
-        if dot_source > 0:  # Source is ahead
-            angle_to_source = math.atan2(dy_source, dx_source)
-            angular_diff_source = abs(angle_to_source - angle)
-            if angular_diff_source > math.pi:
-                angular_diff_source = 2 * math.pi - angular_diff_source
-
-            if angular_diff_source < 0.26:
-                distance_source = math.sqrt(dx_source**2 + dy_source**2)
-                fleet_speed = calculate_fleet_speed(ships)
-                eta_source = distance_source / fleet_speed if fleet_speed > 0 else float('inf')
-
-                if is_ally:
-                    ally_to_source_ships += ships
-                    ally_to_source_min_eta = min(ally_to_source_min_eta, eta_source)
-                else:
-                    enemy_to_source_ships += ships
-                    enemy_to_source_min_eta = min(enemy_to_source_min_eta, eta_source)
-
-        # Track fleets sent from source
-        if from_planet_id == source_id and is_ally:
-            ally_from_source_ships += ships
-
-    # Calculate predicted states
-    target_predicted_ships = target_planet[5] + ally_to_target_ships - enemy_to_target_ships
-    source_predicted_ships = source_planet[5] + ally_to_source_ships - enemy_to_source_ships
-
-    # Normalize using ACTUAL game values
-    # Max ships per fleet: realistically 1-500, use 500 for normalization
-    # Max travel time: board diagonal / min_speed ≈ 141 / 1.0 ≈ 141 steps
-    MAX_SHIPS_NORM = 500.0
-    MAX_ETA_NORM = 150.0  # Max realistic travel time
-
-    # Handle infinite ETAs
-    if ally_to_target_min_eta == float('inf'):
-        ally_to_target_min_eta = MAX_ETA_NORM
-    if enemy_to_target_min_eta == float('inf'):
-        enemy_to_target_min_eta = MAX_ETA_NORM
-    if ally_to_source_min_eta == float('inf'):
-        ally_to_source_min_eta = MAX_ETA_NORM
-    if enemy_to_source_min_eta == float('inf'):
-        enemy_to_source_min_eta = MAX_ETA_NORM
-
-    fleet_features = [
-        # To target (ally) [4]
-        min(1.0, ally_to_target_ships / MAX_SHIPS_NORM),
-        min(1.0, ally_to_target_min_eta / MAX_ETA_NORM),
-        1.0 if ally_to_target_ships > 0 else 0.0,  # Binary: any ally fleets?
-        0.0,  # Reserved
-
-        # To target (enemy) [4]
-        min(1.0, enemy_to_target_ships / MAX_SHIPS_NORM),
-        min(1.0, enemy_to_target_min_eta / MAX_ETA_NORM),
-        1.0 if enemy_to_target_ships > 0 else 0.0,  # Binary: target under attack?
-        0.0,  # Reserved
-
-        # To source (ally) [2]
-        min(1.0, ally_to_source_ships / MAX_SHIPS_NORM),
-        min(1.0, ally_to_source_min_eta / MAX_ETA_NORM),
-
-        # To source (enemy) [3]
-        min(1.0, enemy_to_source_ships / MAX_SHIPS_NORM),
-        min(1.0, enemy_to_source_min_eta / MAX_ETA_NORM),
-        1.0 if enemy_to_source_ships > 0 else 0.0,  # Binary: source under attack?
-
-        # From source [2]
-        min(1.0, ally_from_source_ships / MAX_SHIPS_NORM),
-        1.0 if ally_from_source_ships > 0 else 0.0,  # Binary: already committed?
-
-        # Predicted states [3]
-        target_predicted_ships / MAX_SHIPS_NORM,  # Can be negative!
-        source_predicted_ships / MAX_SHIPS_NORM,  # Can be negative!
-        1.0 if target_predicted_ships < 0 else 0.0,  # Binary: will target flip to enemy?
-    ]
-
-    return fleet_features
-
-
-def encode_pair_features(source_planet, target_planet, global_state, player_id, fleets):
-    """
-    Encode features for a single (source, target) pair
-
-    Returns: [46] numpy array
-    """
-    # Normalization based on ACTUAL game values
-    MAX_PRODUCTION = 5  # From orbit_wars.py: rng.randint(1, 5)
-    MAX_RADIUS = 5.0  # Approximate max from orbit_wars.py (1 + log(5) ≈ 2.6, round to 5)
-    MAX_SHIPS_PLANET = 500.0  # Typical max ships on a planet
-
-    # Source planet [9]
-    src_owner, src_x, src_y, src_radius, src_ships, src_growth = source_planet[1:7]
-    source_features = [
-        src_x / BOARD_SIZE,
-        src_y / BOARD_SIZE,
-        src_radius / MAX_RADIUS,
-        src_ships / MAX_SHIPS_PLANET,
-        src_growth / MAX_PRODUCTION,
-        1.0 if src_owner == player_id else 0.0,
-        1.0 if src_owner != player_id and src_owner != -1 else 0.0,
-        1.0 if src_owner == -1 else 0.0,
-        0.0  # is_comet
-    ]
-
-    # Target planet [9]
-    tgt_owner, tgt_x, tgt_y, tgt_radius, tgt_ships, tgt_growth = target_planet[1:7]
-    target_features = [
-        tgt_x / BOARD_SIZE,
-        tgt_y / BOARD_SIZE,
-        tgt_radius / MAX_RADIUS,
-        tgt_ships / MAX_SHIPS_PLANET,
-        tgt_growth / MAX_PRODUCTION,
-        1.0 if tgt_owner == player_id else 0.0,
-        1.0 if tgt_owner != player_id and tgt_owner != -1 else 0.0,
-        1.0 if tgt_owner == -1 else 0.0,
-        0.0  # is_comet
-    ]
-
-    # Relative features [5]
-    dx = tgt_x - src_x
-    dy = tgt_y - src_y
-    distance = math.sqrt(dx * dx + dy * dy)
-    angle = math.atan2(dy, dx)
-
-    travel_time = get_travel_time(source_planet, target_planet, 100)
-
-    relative_features = [
-        distance / (BOARD_SIZE * 1.414),  # Normalized by max distance
-        (angle + math.pi) / (2 * math.pi),  # Normalize angle
-        (tgt_ships - src_ships) / MAX_SHIPS_PLANET,  # Ship difference
-        min(1.0, travel_time / 150.0),  # Normalized travel time
-        1.0 if tgt_owner != player_id and tgt_owner != -1 else 0.0,  # Target is enemy
-    ]
-
-    # Fleet dynamics [18]
-    fleet_features = analyze_fleets_for_pair(source_planet, target_planet, fleets, player_id)
-
-    # Combine [9 + 9 + 5 + 5 + 18 = 46]
-    features = np.array(
-        source_features + target_features + list(global_state) + relative_features + fleet_features,
-        dtype=np.float32
-    )
-
-    return features
-
-
-def get_valid_pairs(obs):
-    """Get all valid (source, target) pairs"""
-    player_id = obs.get('player', 0)
-    planets = obs.get('planets', [])
-    comet_ids = set(obs.get('comet_planet_ids', []))
-
-    valid_pairs = []
-
-    for src_idx, src_planet in enumerate(planets):
-        src_id, src_owner, src_ships = src_planet[0], src_planet[1], src_planet[5]
-
-        if src_owner != player_id or src_ships < 1:
-            continue
-
-        for tgt_idx, tgt_planet in enumerate(planets):
-            tgt_id, tgt_owner = tgt_planet[0], tgt_planet[1]
-
-            if tgt_owner != player_id and tgt_id not in comet_ids:
-                valid_pairs.append((src_idx, tgt_idx, src_planet, tgt_planet))
-
-    return valid_pairs
-
-
-def encode_game_state(obs):
-    """Encode observation with fleet dynamics"""
-    player_id = obs.get('player', 0)
-    planets = obs.get('planets', [])
-    fleets = obs.get('fleets', [])
-    step = obs.get('step', 0)
-
-    # Global features [5]
-    my_planets = [p for p in planets if p[1] == player_id]
-    enemy_planets = [p for p in planets if p[1] != player_id and p[1] != -1]
-
-    global_state = np.array([
-        step / EPISODE_STEPS,
-        len(my_planets) / 25.0,
-        len(enemy_planets) / 25.0,
-        sum(p[5] for p in my_planets) / 12500.0,  # Total possible ≈ 25 planets * 500 ships
-        sum(p[5] for p in enemy_planets) / 12500.0
-    ], dtype=np.float32)
-
-    # Get valid pairs
-    valid_pairs = get_valid_pairs(obs)
-
-    if not valid_pairs:
-        return np.zeros((0, 46), dtype=np.float32), []
-
-    pair_features = []
-    pair_indices = []
-
-    for src_idx, tgt_idx, src_planet, tgt_planet in valid_pairs:
-        features = encode_pair_features(
-            src_planet, tgt_planet, global_state, player_id, fleets
-        )
-        pair_features.append(features)
-        pair_indices.append((src_idx, tgt_idx))
-
-    pair_features = np.array(pair_features, dtype=np.float32)
-
-    return pair_features, pair_indices
-
-
-def select_top_pairs(network, obs, top_k=10):
-    """Use network to select top K planet pairs"""
-    pair_features, pair_indices = encode_game_state(obs)
-
-    if len(pair_features) == 0:
+# CRITICAL: Add Kaggle's agent directory to Python path FIRST!
+# This allows imports to find network_numpy.py, policy_numpy.py, etc.
+KAGGLE_AGENT_DIR = '/kaggle_simulations/agent/'  # FIXED: actual Kaggle path!
+if os.path.exists(KAGGLE_AGENT_DIR) and KAGGLE_AGENT_DIR not in sys.path:
+    sys.path.insert(0, KAGGLE_AGENT_DIR)
+
+import numpy as np
+import math
+from network_numpy import load_network_from_file
+from strategic_agent_numpy import encode_pair_features
+from policy_numpy import (
+    calculate_interception_angle,
+    is_source_planet_safe,
+    get_or_initialize_cache,
+    MIN_SOURCE_SHIPS
+)
+
+
+# Load trained weights at import time (before first agent call)
+MAX_ACTIONS = 20
+NETWORK = None
+LOAD_STATUS = "not_attempted"
+FIRST_CALL = True
+
+def load_model_weights():
+    """Load weights using Kaggle's actual agent directory."""
+    global NETWORK, LOAD_STATUS
+
+    try:
+        # Kaggle unpacks submissions to /kaggle_simulations/agent/
+        if os.path.exists('/kaggle_simulations/agent/'):
+            base_dir = '/kaggle_simulations/agent/'
+        elif '__file__' in globals():
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+        else:
+            base_dir = '.'
+
+        weights_path = os.path.join(base_dir, 'model_weights.npy')
+
+        if os.path.exists(weights_path):
+            # Gen 55 uses 2×64 architecture (depth=2)
+            NETWORK = load_network_from_file(weights_path, depth=2)
+            LOAD_STATUS = "success"
+        else:
+            LOAD_STATUS = "weights_not_found"
+
+    except Exception as e:
+        LOAD_STATUS = f"error:{type(e).__name__}"
+        NETWORK = None
+
+# Load weights at import time
+load_model_weights()
+
+# Debug: Confirm module loaded and network status
+VERSION = "v8_GEN110_2x64_20260614"
+print(f"VERSION:{VERSION}", flush=True)
+print(f"INIT:LOAD_STATUS={LOAD_STATUS}:NETWORK={NETWORK is not None}", flush=True)
+
+
+def kaggle_to_jax_format(planet):
+    """Convert Kaggle [id, owner, X, Y, ...] to JAX [id, owner, Y, X, ...]"""
+    return [planet[0], planet[1], planet[3], planet[2], planet[4], planet[5], planet[6]]
+
+
+def jax_to_kaggle_format(planet):
+    """Convert JAX [id, owner, Y, X, ...] back to Kaggle [id, owner, X, Y, ...]"""
+    return [planet[0], planet[1], planet[3], planet[2], planet[4], planet[5], planet[6]]
+
+
+def simple_fallback_agent(observation, configuration):
+    """Simple fallback if network fails to load."""
+    player_id = observation['player']
+    planets_kaggle = observation['planets']
+
+    # Convert to JAX format for our functions
+    planets = [kaggle_to_jax_format(p) for p in planets_kaggle]
+    my_planets = [p for p in planets if int(p[1]) == player_id]
+    target_planets = [p for p in planets if int(p[1]) != player_id]
+
+    if not my_planets or not target_planets:
         return []
 
-    pair_features_t = torch.FloatTensor(pair_features).unsqueeze(0)
-
-    with torch.no_grad():
-        network.eval()
-        scores = network(pair_features_t)
-        scores = scores.squeeze(0).numpy()
-
-    exp_scores = np.exp(scores - scores.max())
-    probs = exp_scores / exp_scores.sum()
-
-    top_k = min(top_k, len(probs))
-    top_indices = np.argsort(probs)[-top_k:][::-1]
-
-    planets = obs.get('planets', [])
     actions = []
+    for source in my_planets[:3]:
+        if source[5] < 10:
+            continue
 
-    for idx in top_indices:
-        src_idx, tgt_idx = pair_indices[idx]
-        src_id = planets[src_idx][0]
-        tgt_id = planets[tgt_idx][0]
-        actions.append((src_id, tgt_id))
+        # Find nearest target
+        best_target = None
+        best_dist = float('inf')
+
+        for target in target_planets:
+            dx = target[3] - source[3]
+            dy = target[2] - source[2]
+            dist = math.sqrt(dx*dx + dy*dy)
+            if dist < best_dist:
+                best_dist = dist
+                best_target = target
+
+        if best_target is not None:
+            ships = max(1, int(source[5] * 0.5))
+            source_y, source_x = source[2], source[3]
+            target_y, target_x = best_target[2], best_target[3]
+            dx = target_x - source_x
+            dy = target_y - source_y
+            angle = math.atan2(dy, dx)
+
+            # Sun avoidance
+            CENTER = 50.0
+            dist_to_sun = math.sqrt((source_x - CENTER)**2 + (source_y - CENTER)**2)
+            if dist_to_sun < 40:
+                angle_to_sun = math.atan2(CENTER - source_y, CENTER - source_x)
+                angle_diff = abs((angle - angle_to_sun + math.pi) % (2*math.pi) - math.pi)
+                if math.degrees(angle_diff) < 25:
+                    continue
+
+            actions.append([int(source[0]), angle, ships])
 
     return actions
 
 
-def create_agent(network):
-    """Create hybrid agent: NN for strategy, adaptive physics for execution"""
+def agent(observation, configuration):
+    """
+    Main agent function called by Kaggle.
 
-    def agent(obs):
-        player_id = obs.get('player', 0)
-        planets = obs.get('planets', [])
-        initial_planets = obs.get('initial_planets', [])
-        angular_velocity = obs.get('angular_velocity', 0.03)
-        comet_planet_ids = obs.get('comet_planet_ids', [])
-        comets = obs.get('comets', [])
-        fleets = obs.get('fleets', [])
+    Args:
+        observation: Game state observation (Kaggle format: [id, owner, X, Y, ...])
+        configuration: Game configuration
 
-        strategic_actions = select_top_pairs(network, obs, top_k=20)
+    Returns:
+        list: Actions in format [[planet_id, angle, ships], ...]
+    """
+    # CRITICAL: Print IMMEDIATELY to confirm our agent is called
+    step = observation.get('step', -1)
+    print(f"STEP{step}:MY_AGENT_RUNNING", flush=True)
 
-        if not strategic_actions:
+    try:
+        # Get player info
+        player_id = observation['player']
+        planets_kaggle = observation['planets']
+        fleets_kaggle = observation.get('fleets', [])
+        step = observation.get('step', 0)
+        angular_velocity = observation.get('angular_velocity', 0.0)
+        initial_planets_kaggle = observation.get('initial_planets', planets_kaggle)
+
+        # Debug: Print which path we're taking (only on step 0)
+        global FIRST_CALL
+        if FIRST_CALL:
+            FIRST_CALL = False
+            if NETWORK is None:
+                print("USING:FALLBACK", flush=True)
+            else:
+                print("USING:NEURAL_NETWORK", flush=True)
+                # Test network with dummy input to verify it works (20 features)
+                test_input = np.random.randn(1, 20).astype(np.float32)
+                test_scores, test_fracs = NETWORK.forward(test_input)
+                print(f"NETWORK_TEST:scores={test_scores[0]:.3f}:fracs={test_fracs[0]:.3f}", flush=True)
+
+        # If network failed to load, use simple fallback
+        if NETWORK is None:
+            return simple_fallback_agent(observation, configuration)
+
+        # Convert planets/fleets from Kaggle [X,Y] to JAX [Y,X] format
+        planets = np.array([kaggle_to_jax_format(p) for p in planets_kaggle], dtype=np.float32)
+        initial_planets = np.array([kaggle_to_jax_format(p) for p in initial_planets_kaggle], dtype=np.float32)
+
+        # Initialize pre-computed planet positions cache (needs JAX format)
+        class ObsWrapper:
+            pass
+        obs_wrapper = ObsWrapper()
+        obs_wrapper.initial_planets = initial_planets
+        obs_wrapper.angular_velocity = angular_velocity
+        get_or_initialize_cache(obs_wrapper)
+        fleets_list = [kaggle_to_jax_format(f) for f in fleets_kaggle]
+
+        # Pad planets to MAX_PLANETS
+        MAX_PLANETS = 100
+        planets_padded = np.zeros((MAX_PLANETS, 7), dtype=np.float32)
+        planet_mask = np.zeros(MAX_PLANETS, dtype=bool)
+        n_planets = min(len(planets), MAX_PLANETS)
+        if n_planets > 0:
+            planets_padded[:n_planets] = planets[:n_planets]
+            planet_mask[:n_planets] = True
+
+        # Pad fleets to MAX_FLEETS
+        MAX_FLEETS = 1000
+        fleets_padded = np.zeros((MAX_FLEETS, 7), dtype=np.float32)
+        fleet_mask = np.zeros(MAX_FLEETS, dtype=bool)
+        n_fleets = min(len(fleets_list), MAX_FLEETS)
+        if n_fleets > 0:
+            fleets_padded[:n_fleets] = np.array(fleets_list[:n_fleets])
+            fleet_mask[:n_fleets] = True
+
+        # Build global state
+        time_remaining = min(step / 500.0, 1.0)
+
+        my_total_ships = sum([p[5] for p in planets if int(p[1]) == player_id])
+        enemy_total_ships = sum([p[5] for p in planets if int(p[1]) != player_id and int(p[1]) >= 0])
+
+        global_state = np.array([
+            time_remaining,
+            my_total_ships / 1000.0,
+            enemy_total_ships / 1000.0,
+            0.0  # padding
+        ], dtype=np.float32)
+
+        # Find leader
+        player_planet_counts = {}
+        for p in planets:
+            owner = int(p[1])
+            if owner >= 0:
+                player_planet_counts[owner] = player_planet_counts.get(owner, 0) + 1
+        leader_id = max(player_planet_counts, key=player_planet_counts.get) if player_planet_counts else -1
+
+        # Find valid source planets (owned, not comets, >=10 ships, safe from attack)
+        my_planets = []
+        for p in planets:
+            # Exclude comets (ID > 100)
+            if int(p[1]) == player_id and p[5] >= MIN_SOURCE_SHIPS and p[0] < 100:
+                # Check if safe from incoming attacks
+                if is_source_planet_safe(p, fleets_list, player_id):
+                    my_planets.append(p)
+
+        if not my_planets:
             return []
 
-        planet_by_id = {p[0]: p for p in planets}
-        initial_by_id = {p[0]: p for p in initial_planets}
-        current_path_indices = [group['path_index'] for group in comets]
+        # Find all target planets (not comets)
+        target_planets = []
+        for p in planets:
+            if p[0] < 100:  # Not a comet
+                target_planets.append(p)
 
-        # Track available ships at each source (for greedy allocation)
-        source_availability = {p[0]: p[5] for p in planets if p[1] == player_id}
+        if not target_planets:
+            return []
 
-        moves = []
+        # Create initial planet lookup (by ID)
+        initial_planet_by_id = {}
+        for p in initial_planets:
+            initial_planet_by_id[int(p[0])] = p
 
-        for src_id, tgt_id in strategic_actions:
-            if src_id not in planet_by_id or tgt_id not in planet_by_id:
-                continue
+        # Score all source-target pairs
+        pair_scores = []
+        for source in my_planets:
+            for target in target_planets:
+                # Skip self-attacks
+                if source[0] == target[0]:
+                    continue
 
-            # Check source availability (greedy allocation)
-            available = source_availability.get(src_id, 0)
-            if available < 1:
-                continue
+                # Encode features (uses JAX format internally)
+                features = encode_pair_features(
+                    source, target, global_state, player_id,
+                    fleets_padded, fleet_mask, leader_id,
+                    planets_padded, planet_mask,
+                    initial_planets, angular_velocity, step
+                )
 
-            source = planet_by_id[src_id]
-            target = planet_by_id[tgt_id]
+                # Get network prediction
+                features_batch = features.reshape(1, -1)
+                scores, ship_fractions = NETWORK.forward(features_batch)
 
-            initial_source = initial_by_id.get(src_id, source)
-            initial_target = initial_by_id.get(tgt_id, target)
+                pair_scores.append({
+                    'source': source,
+                    'target': target,
+                    'score': float(scores[0]),
+                    'ship_fraction': float(ship_fractions[0])
+                })
 
-            # Calculate minimum ships needed WITH PROPER FLEET TIMING
-            min_needed = calculate_minimum_ships_needed(source, target, fleets, player_id)
+        # Sort by score (descending)
+        pair_scores.sort(key=lambda x: x['score'], reverse=True)
 
-            # Skip if ally already has it covered
-            if min_needed >= 999999:
-                continue
+        # Generate actions for top MAX_ACTIONS pairs
+        actions = []
+        for i, pair in enumerate(pair_scores[:MAX_ACTIONS]):
+            source = pair['source']
+            target = pair['target']
+            ship_fraction = pair['ship_fraction']
 
-            # Only attack if we have enough
-            if available < min_needed:
-                continue  # Not enough ships - skip this target
+            # Calculate ships to send
+            available_ships = source[5]
+            ships_to_send = int(available_ships * ship_fraction)
+            ships_to_send = max(1, min(ships_to_send, int(available_ships)))
 
-            # Use minimum needed (enables swarms!)
-            desired_ships = min(min_needed, available)
+            # Get initial target planet for rotation prediction
+            target_id = int(target[0])
+            initial_target = initial_planet_by_id.get(target_id, target)
 
-            result = find_safe_fleet_size_adaptive(
-                source, target, initial_source, initial_target,
-                desired_ships, available, angular_velocity, comets,
-                current_path_indices, comet_planet_ids
+            # Calculate angle with trajectory validation and moving target prediction
+            # NOTE: angle is calculated in JAX format [Y,X], but Kaggle uses [X,Y]
+            angle_jax, angle_valid = calculate_interception_angle(
+                source, target, initial_target, ships_to_send,
+                angular_velocity, step,
+                all_planets=planets
             )
 
-            if result is None:
-                continue
+            # FIXED: No conversion needed!
+            # policy_numpy.py now returns angles in correct Kaggle format (atan2(dy, dx))
+            # after we fixed it from the incorrect atan2(dx, dy)
+            angle_kaggle = angle_jax
 
-            angle, _, ships = result
+            # Only add if trajectory is valid
+            if angle_valid:
+                planet_id = int(source[0])
+                actions.append([planet_id, angle_kaggle, ships_to_send])
 
-            # Only proceed if we got enough ships
-            if ships >= min_needed - 2:  # Allow small tolerance
-                moves.append([src_id, angle, ships])
-                # Update availability (CRITICAL for greedy allocation)
-                source_availability[src_id] = available - ships
+        # Print what we're returning
+        if step == 0:
+            print(f"STEP{step}:RETURNING_{len(actions)}_ACTIONS", flush=True)
+        return actions
 
-            planet_by_id[src_id] = list(source)
-            planet_by_id[src_id][5] -= ships
-
-        return moves
-
-    return agent
-
-
-
-
-# ============================================================================
-# AGENT FUNCTION - Required for Kaggle
-# ============================================================================
-
-_network = None
-
-def _load_network():
-    """Load network weights"""
-    global _network
-    if _network is None:
-        _network = StrategicNetwork(hidden_size=64, verbose=False)
-        weight_paths = ["generalized_best.pth", "./generalized_best.pth"]
-        for path in weight_paths:
-            try:
-                if os.path.exists(path):
-                    _network.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
-                    break
-            except:
-                pass
-        _network.eval()
-    return _network
-
-
-def agent(obs):
-    """Main agent function for Kaggle"""
-    try:
-        network = _load_network()
-        return create_agent(network)(obs)
     except Exception as e:
-        return []
+        # Catch any runtime errors and log them
+        import traceback
+        print(f"!!! AGENT ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return []  # Return empty actions to avoid disqualification
+
+
