@@ -266,7 +266,8 @@ class SelfPlayESTrainer:
                  random_opponent_ratio: float = 0.2,
                  precise_opponent_ratio: float = 0.1,
                  mix_2p_4p: bool = False,
-                 replay_dir: str = None):
+                 replay_dir: str = None,
+                 escape_sigma_mult: float = 2.5):
 
         self.network_class = network_class
         self.hidden_size = hidden_size
@@ -292,14 +293,19 @@ class SelfPlayESTrainer:
         self.elite_count = 1  # Keep 1 best agent
         self.base_sigma = sigma  # Normal exploration sigma
         self.stagnation_threshold = 15  # Gens without improvement before escape
-        self.exploration_sigma = sigma * 2.5  # Larger sigma when stuck
+        # Auto-escape multiplier: when stuck, sigma jumps to sigma*escape_mult to explore.
+        # Set escape_sigma_mult=1.0 to DISABLE the jump - important when warm-starting a
+        # strong agent at a deliberately LOW sigma (the jump would blow sigma back up and
+        # re-introduce the very drift that knocked the good weights off-peak).
+        self.escape_sigma_mult = escape_sigma_mult
+        self.exploration_sigma = sigma * escape_sigma_mult  # Larger sigma when stuck
         self.stagnation_counter = 0
         self.last_best_fitness = -float('inf')
         self.elite_params = None  # Best agent from previous generation
 
         # Initialize network
         key = random.PRNGKey(0)
-        dummy_input = jnp.ones((1, 20))  # 20 features (Phase 3.3+ memory optimized)
+        dummy_input = jnp.ones((1, 24))  # 23 features (20 + 3 defense/holdability)
         self.network = network_class(hidden_size=hidden_size, depth=network_depth)
         self.params = self.network.init(key, dummy_input)
 
@@ -328,7 +334,7 @@ class SelfPlayESTrainer:
         print(f'  Antithetic sampling: ENABLED (mirror perturbations reduce gradient variance)')
         print(f'  Elite preservation: {self.elite_count} agent(s) kept per generation (prevents drift)')
         print(f'  Auto-escape: Sigma {self.base_sigma:.3f} -> {self.exploration_sigma:.3f} after {self.stagnation_threshold} stagnant gens')
-        print(f'  Feature optimization: 20 features (v8 Phase 3 - ES-optimized, 17x faster with caching)')
+        print(f'  Feature optimization: 24 features (20 base + 4 defense/holdability/reinforcement)')
         print(f'  Game modes: {"2-player AND 4-player (50/50 mix)" if mix_2p_4p else "2-player only"}')
         print(f'  Replay generation: Every 5 generations -> {self.replay_dir}')
 
@@ -438,7 +444,8 @@ class SelfPlayESTrainer:
             chunk_types = opponent_types[start_idx:end_idx]
             chunk_positions = agent_positions[start_idx:end_idx]
 
-            chunk_wins = self.rollout_games_batch(chunk_states, chunk_agent1, chunk_agent2, chunk_types, chunk_positions, 500)
+            # Evaluation/gates use BINARY wins only (the dense score is for ES fitness).
+            chunk_wins, _chunk_scores = self.rollout_games_batch(chunk_states, chunk_agent1, chunk_agent2, chunk_types, chunk_positions, 500)
             chunk_wins = jax.block_until_ready(chunk_wins)
             all_wins.append(chunk_wins)
 
@@ -773,25 +780,57 @@ class SelfPlayESTrainer:
         # term_history: [max_steps, batch_size]
         # agent_positions: [batch_size]
 
-        def get_final_reward_for_game(game_idx):
-            # Extract this game's history
-            rewards = rewards_history[:, game_idx, :]  # [max_steps, 4]
-            terminated = term_history[:, game_idx]      # [max_steps]
+        # Extract the binary WIN and a TIME-SHAPED dense fitness SCORE from the SAME
+        # terminal reward, so they stay consistent.
+        #
+        # The engine's terminal reward (orbit_wars_jax.check_termination) is:
+        #     r = tanh(log(my_ships / max(enemy_ships,1)))  +  10 * is_winner
+        # i.e. a ship-ratio margin in (-1,1) PLUS a +10 winner bonus. So:
+        #     win    = (r > 0)              # the +10 bonus dominates -> exact old metric
+        #     margin = r - 10*(r > 1)       # strip the bonus -> pure tanh(log ratio) in (-1,1)
+        #
+        # WHY TIME-SHAPED (2026-06-20): binary win/loss gave ES no gradient near 50% win
+        # rate. But the ship-ratio MARGIN alone also saturates - games vs the precise agent
+        # end in blowouts (e.g. 99 vs 20356 -> ratio ~200 -> tanh(log)~+1.0), so margin
+        # collapses back to ~+/-1 and carries no gradient either. The signal that does NOT
+        # saturate is TIME: a net that dies at step 100 and one that survives to step 450 are
+        # both "losses", but the second is far closer to competent; likewise a fast win beats
+        # a slow grind. We fold normalized end-time into the score:
+        #     t_frac = term_step / max_steps        in (0,1]
+        #   WIN:  +1 + W_SPEED*(1 - t_frac) + W_MARGIN*margin   (faster win -> higher, up to ~+1.6)
+        #   LOSS: -1 + W_SURV *(t_frac)     + W_MARGIN*margin   (longer survival -> higher, up to ~-0.4)
+        # Sign is preserved (wins keep score >= ~+1-eps region above 0, losses below 0) as long
+        # as the shaping weights stay < 1, so sign(score)==win and ES optimizes the same
+        # objective - just with a smooth, non-saturating gradient. `wins` stays the exact old
+        # binary metric for reporting and the multi-criteria gates; only ES fitness uses scores.
+        W_SPEED = 0.6    # reward winning sooner
+        W_SURV = 0.6     # reward surviving longer when losing
+        W_MARGIN = 0.3   # small ship-ratio tiebreaker within a band
+        max_steps_f = float(max_steps)
+
+        def extract_for_game(game_idx):
+            rewards = rewards_history[:, game_idx, :]   # [max_steps, 4]
+            terminated = term_history[:, game_idx]       # [max_steps]
             agent_pos = agent_positions[game_idx]
-
-            # Find termination step
-            term_step = jnp.argmax(terminated)
+            term_step = jnp.argmax(terminated)           # first True; 0 if none
             has_term = jnp.any(terminated)
+            # If a game never set terminated (shouldn't happen at max_steps==episodeSteps),
+            # treat it as running the full horizon.
+            t_step = jnp.where(has_term, term_step.astype(jnp.float32), max_steps_f)
+            t_frac = jnp.clip(t_step / max_steps_f, 0.0, 1.0)
 
-            # Get final rewards for all players
             final_reward_vec = jnp.where(has_term, rewards[term_step], rewards[-1])
+            r = final_reward_vec[agent_pos]
+            win = jnp.where(r > 0, 1.0, 0.0)
+            margin = r - 10.0 * jnp.where(r > 1.0, 1.0, 0.0)   # pure tanh(log ratio), (-1,1)
 
-            # Extract agent's reward
-            agent_reward = final_reward_vec[agent_pos]
-            return jnp.where(agent_reward > 0, 1.0, 0.0)
+            win_score = 1.0 + W_SPEED * (1.0 - t_frac) + W_MARGIN * margin
+            loss_score = -1.0 + W_SURV * t_frac + W_MARGIN * margin
+            score = jnp.where(win > 0.5, win_score, loss_score)
+            return win, score
 
-        wins = vmap(get_final_reward_for_game)(jnp.arange(batch_size))
-        return wins
+        wins, scores = vmap(extract_for_game)(jnp.arange(batch_size))
+        return wins, scores
 
     def train_generation(self, key, generation):
         """Train one generation with self-play curriculum"""
@@ -838,7 +877,8 @@ class SelfPlayESTrainer:
 
         # Process in chunks
         eval_start = time.time()
-        all_wins = []
+        all_wins = []      # binary win/loss per game (reporting + gates)
+        all_scores = []    # dense margin per game (ES fitness signal)
 
         num_chunks = (total_games + self.chunk_size - 1) // self.chunk_size
 
@@ -853,9 +893,10 @@ class SelfPlayESTrainer:
         chunk_opp_types = opponent_types[0:self.chunk_size]
         chunk_agent_positions = agent_positions[0:self.chunk_size]
 
-        chunk_wins = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
-        chunk_wins = jax.block_until_ready(chunk_wins)
+        chunk_wins, chunk_scores = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
+        chunk_wins, chunk_scores = jax.block_until_ready((chunk_wins, chunk_scores))
         all_wins.append(chunk_wins)
+        all_scores.append(chunk_scores)
 
         if generation == 1:
             compile_time = time.time() - compile_start
@@ -897,12 +938,14 @@ class SelfPlayESTrainer:
                 chunk_opp_types = pad_types(chunk_opp_types)
                 chunk_agent_positions = pad_positions(chunk_agent_positions)
 
-                chunk_wins = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
+                chunk_wins, chunk_scores = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
                 chunk_wins = chunk_wins[:actual_size]
+                chunk_scores = chunk_scores[:actual_size]
             else:
-                chunk_wins = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
+                chunk_wins, chunk_scores = self.rollout_games_batch(chunk_states, chunk_agent_params, chunk_opp_params, chunk_opp_types, chunk_agent_positions, 500)
 
             all_wins.append(chunk_wins)
+            all_scores.append(chunk_scores)
 
             if (chunk_idx + 1) % 2 == 0 or chunk_idx == num_chunks - 1:
                 elapsed = time.time() - eval_start
@@ -913,14 +956,20 @@ class SelfPlayESTrainer:
                 print(f'    Chunk {chunk_idx + 1}/{num_chunks}: {games_done}/{total_games} games ({rate:.0f} g/s, ETA {eta:.0f}s)', flush=True)
 
         # Combine all chunks
-        all_wins = jnp.concatenate(all_wins)
+        all_wins = jnp.concatenate(all_wins)        # binary, for reporting + gates
+        all_scores = jnp.concatenate(all_scores)    # dense margin, for ES fitness
 
-        # Reshape to [population_size, games_per_individual]
+        # ES FITNESS uses the DENSE margin score, not binary win/loss. Binary fitness gave
+        # almost no gradient near 50% win rate (every individual scored ~0.5, so the
+        # perturbation-weighted gradient was mostly noise and the agent plateaued). The
+        # dense score in (-1,1) rewards "win by more / lose by less", giving ES a smooth
+        # signal to follow while sign(score)==win so it still optimizes the same objective.
+        scores_per_ind = all_scores.reshape(self.population_size, self.games_per_individual)
+        fitnesses = np.array(jnp.mean(scores_per_ind, axis=1))
+
+        # Binary win rate per individual kept for reporting/milestones (NOT for the ES grad).
         wins_per_ind = all_wins.reshape(self.population_size, self.games_per_individual)
-
-        # Average over games for each individual
-        fitnesses = jnp.mean(wins_per_ind, axis=1)
-        fitnesses = np.array(fitnesses)
+        win_rates = np.array(jnp.mean(wins_per_ind, axis=1))
 
         eval_time = time.time() - eval_start
         print(f'  Evaluation complete: {eval_time:.1f}s ({total_games / eval_time:.0f} games/s)')
@@ -1019,6 +1068,9 @@ class SelfPlayESTrainer:
             self.log_network_io(best_params_dict, generation)
 
         return {
+            # NOTE: 'fitness' fields are now the DENSE margin score in [-1,1] (the ES
+            # objective), NOT a win rate. 'mean_win_rate'/'max_win_rate' carry the binary
+            # win fraction for human-readable reporting. The monitor prints win rate.
             'mean_fitness': float(fitnesses.mean()),
             'max_fitness': float(fitnesses.max()),
             'min_fitness': float(fitnesses.min()),
@@ -1027,6 +1079,8 @@ class SelfPlayESTrainer:
             'top_10_percent': float(np.percentile(fitnesses, 90)),
             'bottom_10_percent': float(np.percentile(fitnesses, 10)),
             'all_fitnesses': fitnesses.tolist(),
+            'mean_win_rate': float(win_rates.mean()),
+            'max_win_rate': float(win_rates.max()),
             'opponent_pool_stats': self.opponent_pool.get_stats(),
             'win_rate_vs_best': opp_type_wins.get(0, None),
             'win_rate_vs_random': opp_type_wins.get(1, None),
@@ -1105,7 +1159,7 @@ class SelfPlayESTrainer:
         fraction = float(ship_fractions[0])
 
         # Log results
-        print(f'  Feature stats (20 features - v8 Phase 3 ES-optimized):')
+        print(f'  Feature stats (24 features - 20 base + 4 defense/reinforcement):')
         print(f'    Min:  {float(jnp.min(features)):8.3f}')
         print(f'    Max:  {float(jnp.max(features)):8.3f}')
         print(f'    Mean: {float(jnp.mean(features)):8.3f}')

@@ -70,6 +70,59 @@ class StrategicNetworkDualHead(nn.Module):
         return scores, ship_fractions
 
 
+class StrategicNetworkActorCritic(nn.Module):
+    """Actor-Critic network for PPO (gradient RL), 2026-06-21.
+
+    Same trunk + same TWO policy heads as StrategicNetworkDualHead (so policy weights can
+    be transferred by-name from a grafted/ES checkpoint), PLUS a third VALUE (critic) head
+    that PPO needs for advantage estimation.
+
+    CRITICAL ordering: the value head's Dense layers are defined LAST, so under flax's
+    nn.compact auto-naming the trunk (Dense_0..Dense_{depth-1}) and the two policy heads
+    (score: Dense_{depth},Dense_{depth+1}; fraction: Dense_{depth+2},Dense_{depth+3}) keep
+    the EXACT same layer names/shapes as StrategicNetworkDualHead. That lets us copy those
+    leaves straight from the grafted 24-feature policy and only fresh-init the value head.
+
+    Input:  [batch, 24] feature vectors
+    Output: (scores, ship_fraction_mean, values)
+        - scores:              [batch] target-priority logits (categorical over targets)
+        - ship_fraction_mean:  [batch] mean of the ship-fraction action in (0.1, 0.95)
+        - values:              [batch] state-value estimate (critic; per (src,tgt) pair)
+    The ship-fraction LOG-STD is a separate global parameter (state-independent), standard
+    for continuous PPO, declared as a self.param so it is learned but not feature-dependent.
+    """
+    hidden_size: int = 64
+    depth: int = 2
+
+    @nn.compact
+    def __call__(self, pair_features) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        x = pair_features
+
+        # Shared trunk (same as dual-head)
+        for i in range(self.depth):
+            x = nn.Dense(self.hidden_size)(x)
+            x = nn.leaky_relu(x, negative_slope=0.01)
+
+        # HEAD 1: score / target-priority logit (identical to dual-head)
+        score_head = nn.Dense(self.hidden_size // 2)(x)
+        score_head = nn.leaky_relu(score_head, negative_slope=0.01)
+        scores = nn.Dense(1)(score_head).squeeze(-1)
+
+        # HEAD 2: ship-fraction MEAN (identical structure to dual-head's fraction head)
+        fraction_head = nn.Dense(self.hidden_size // 2)(x)
+        fraction_head = nn.leaky_relu(fraction_head, negative_slope=0.01)
+        frac_mean = nn.Dense(1)(fraction_head)
+        frac_mean = nn.sigmoid(frac_mean).squeeze(-1)
+        frac_mean = jnp.clip(frac_mean, 0.1, 0.95)
+
+        # HEAD 3: VALUE / critic (NEW - defined LAST to preserve earlier layer names)
+        value_head = nn.Dense(self.hidden_size // 2)(x)
+        value_head = nn.leaky_relu(value_head, negative_slope=0.01)
+        values = nn.Dense(1)(value_head).squeeze(-1)
+
+        return scores, frac_mean, values
+
+
 class StrategicNetworkDualHeadDeep(nn.Module):
     """Deeper dual-head network with increased capacity
 
@@ -131,7 +184,7 @@ if __name__ == "__main__":
     print("-" * 80)
     key = random.PRNGKey(0)
     network = StrategicNetworkDualHead(hidden_size=64)
-    dummy_input = jnp.ones((10, 20))
+    dummy_input = jnp.ones((10, 24))
     params = network.init(key, dummy_input)
     param_count = sum(x.size for x in jax.tree_util.tree_leaves(params))
 

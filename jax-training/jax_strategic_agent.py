@@ -606,22 +606,33 @@ def encode_pair_features(source_planet, target_planet, global_state, player_id,
     position_uncertainty = jnp.where(target_is_static, 0.0, jnp.minimum(arc_length / 20.0, 1.0))
 
     # Temporal [3]
-    # Calculate threat using pre-computed arrivals if available
+    # Enemy ships arriving at the target within 15 steps (the "threat" window). Needed
+    # both for target_threat AND the new reinforcement_value below, so compute the raw
+    # threat_ships explicitly here (was buried inside the tgt_arrivals branch).
     if tgt_arrivals is not None:
         threat_ships = count_enemy_fleets_from_arrivals(tgt_arrivals, 15.0)
-        target_threat = jnp.minimum(threat_ships / (tgt_ships + 1.0), 1.0)
     else:
-        # Fallback: need to compute arrivals
         fleets = game_state.fleets
         fleet_mask = game_state.fleet_mask
         tgt_initial_idx = jnp.argmax(game_state.initial_planets[:, 0] == tgt_id)
         target_initial = game_state.initial_planets[tgt_initial_idx]
+        tgt_arr_fallback = get_fleet_arrivals_to_planet(
+            target_planet, target_initial, fleets, fleet_mask, player_id,
+            game_state.angular_velocity, game_state.step, max_arrival_time=15.0)
+        threat_ships = count_enemy_fleets_from_arrivals(tgt_arr_fallback, 15.0)
 
-        target_threat = calculate_threat_level(
-            target_planet, target_initial,
-            fleets, fleet_mask, player_id,
-            game_state.angular_velocity, game_state.step
-        )
+    # target_threat: UNSIGNED magnitude in [0,1] (enemy ships arriving / defenders).
+    # IMPORTANT (2026-06-21): this MUST stay unsigned to preserve warm-start compatibility
+    # with the 63%-vs-precise checkpoint, which was trained on the unsigned definition.
+    # We briefly made it ownership-signed, but that CHANGED the meaning of an existing
+    # input the trained weights depend on, dropping the grafted net 63% -> 30%. The
+    # "defend my own planet" intent is instead carried ADDITIVELY by the new, zero-grafted
+    # `reinforcement_value` feature (below) - which is the correct way to extend a
+    # warm-started net: only APPEND new inputs, never redefine ones it already learned.
+    # tgt_is_owned is still needed by reinforcement_value.
+    tgt_is_owned = tgt_owner == player_id
+    target_threat = jnp.minimum(threat_ships / (tgt_ships + 1.0), 1.0)
+
     time_remaining = (EPISODE_STEPS - game_state.step) / EPISODE_STEPS
     travel_time_normalized = jnp.minimum(travel_time / 50.0, 1.0)
 
@@ -657,7 +668,67 @@ def encode_pair_features(source_planet, target_planet, global_state, player_id,
     # usable signal. Still clipped to 1.0.
     ally_support_normalized = jnp.minimum(ally_fleets_support / 50.0, 1.0)
 
-    # Assemble [20 features] - removed source_resilience (redundant with source_threat)
+    # ------------------------------------------------------------------
+    # DEFENSE / HOLDABILITY FEATURES [3] (added 2026-06-20)
+    # Diagnosis of why the ES net loses to the precise agent: it expands fast but is a
+    # "leaky bucket" - it captures planets then immediately loses them (planet count
+    # churns +3/-3/+5/-5...), because it under-defends (avg ships/planet crashes to ~9
+    # right when planets fall) and keeps attacking instead of consolidating. Precise has
+    # an explicit defense pass + holdability logic; the net had neither the behavior NOR
+    # the FEATURES to learn it. The existing source_threat/target_threat are weak ratio
+    # signals; these three give the net the information to decide "hold/defend vs attack".
+
+    # 1. SOURCE LOSS RISK: will the planet we'd launch FROM fall to an incoming attack?
+    #    margin = enemy_arriving_soon - (current defenders + production over their ETA).
+    #    Positive -> the source is about to be lost; draining it to attack is suicidal,
+    #    the net should hold ships home. (enemy_fleets_to_source = enemy ships arriving
+    #    at the source within 25 steps, already computed above.) Normalize by source ship
+    #    scale and squash to [-1,1]: +1 = doomed source, -1 = totally safe.
+    src_defense = src_ships + src_growth * 10.0   # defenders + ~10 steps of production
+    source_loss_risk = jnp.tanh((enemy_fleets_to_source - src_defense) / 30.0)
+
+    # 2. LOCAL DEFENSE BALANCE around the SOURCE (our territory): net ally-vs-enemy ship
+    #    strength within 30u of the source. calculate_local_strength returns
+    #    (ally-enemy)/(ally+enemy+1) in [-1,1]. Negative = enemy out-massing us locally
+    #    -> we are OVER-EXTENDED and should consolidate, not launch more attacks. This is
+    #    the signal the net lacked when it kept attacking (15-25 fleets out) while bleeding
+    #    planets. (local_balance above is around the TARGET; this is around the SOURCE.)
+    source_local_balance = calculate_local_strength(
+        source_planet[2:4], planets, planet_mask, player_id, radius=30.0)
+
+    # 3. TARGET HOLDABILITY: if we capture this target, can we keep it? Exposure = enemy
+    #    planets crowding the target. High nearby-enemy count -> it will be retaken (this
+    #    is exactly why precise AVOIDS rotating/border planets early). Map enemy crowding
+    #    to a holdability score in [0,1]: 1 = safe to hold (no enemies near), 0 = will be
+    #    immediately contested. Distinct from target_defensibility (which divides the
+    #    target's OWN ships by enemies); this is purely about post-capture exposure.
+    tgt_nearby_enemies = count_nearby_enemies(
+        target_planet[2:4], planets, planet_mask, player_id, radius=25.0)
+    target_holdability = 1.0 / (1.0 + tgt_nearby_enemies)
+
+    # 4. REINFORCEMENT VALUE (critical fix 2026-06-21): the audit proved the net could
+    #    not VALUE saving its own planets - fleet_advantage scored ATTACKING a neutral
+    #    (0.74) HIGHER than REINFORCING our about-to-fall planet (0.55), because
+    #    fleet_advantage treats the owned target's own ships as "defense to overcome".
+    #    None of features 1-3 fix this: they describe the SOURCE / post-capture exposure,
+    #    not the urgency+value of defending THIS owned target. This feature is the missing
+    #    signal precise wins on: for an OWNED target, how urgently and how valuably should
+    #    we reinforce it = (incoming enemy shortfall) scaled by the planet's production
+    #    value. Zero for non-owned targets (reinforcement only applies to our planets).
+    #      shortfall = enemy_arriving - (current ships + production until they arrive)
+    #      positive shortfall -> planet will FALL without help.
+    #    Weighted by production (a prod-4 planet is worth saving more than prod-1), and
+    #    squashed to [0,1]: ~1 = high-value planet about to fall (DEFEND NOW), 0 = safe or
+    #    not ours. This is the inverse intent of fleet_advantage, given as its own feature.
+    defenders_until_arrival = tgt_ships + tgt_growth * jnp.minimum(travel_time, 15.0)
+    reinforce_shortfall = jnp.maximum(threat_ships - defenders_until_arrival, 0.0)
+    # urgency in [0,1): shortfall relative to a ~30-ship attack scale; value scale by prod.
+    reinforce_urgency = reinforce_shortfall / (reinforce_shortfall + 30.0)
+    prod_weight = jnp.minimum(tgt_growth, 5.0) / 5.0
+    reinforcement_value = jnp.where(
+        tgt_is_owned, reinforce_urgency * (0.5 + 0.5 * prod_weight), 0.0)
+
+    # Assemble [24 features] - 20 original + 3 defense/holdability + reinforcement_value
     features = jnp.array([
         # Source Planet [3]
         source_support_capacity,      # Can source spare ships (ships/production)
@@ -682,10 +753,16 @@ def encode_pair_features(source_planet, target_planet, global_state, player_id,
         ally_support_normalized,      # Our fleets already heading to target (coordination)
 
         # Global/Strategic [4]
-        local_balance,                # Nearby ally/enemy strength
+        local_balance,                # Nearby ally/enemy strength (around TARGET)
         my_planets_normalized,        # Our planet count
         enemy_planets_normalized,     # Enemy planet count
         time_remaining,               # Game time left
+
+        # Defense / Holdability [4] (lets the net learn defend/consolidate)
+        source_loss_risk,             # Source about to fall? (+1 doomed, -1 safe)
+        source_local_balance,         # Ally-vs-enemy strength around SOURCE (-1 overextended)
+        target_holdability,           # Can we keep target after capture? (1 safe, 0 contested)
+        reinforcement_value,          # OWNED target about to fall & worth saving? (1 defend now, 0 safe/not-ours)
     ])
 
     return features
@@ -706,7 +783,7 @@ if __name__ == "__main__":
     network = StrategicNetworkDualHead(hidden_size=64, depth=2)
 
     # Initialize with dummy input (20 features - Phase 3.3+ memory optimized)
-    dummy_input = jnp.ones((10, 20))
+    dummy_input = jnp.ones((10, 24))
     params = network.init(key, dummy_input)
 
     # Count parameters

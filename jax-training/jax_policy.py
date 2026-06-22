@@ -762,7 +762,23 @@ def generate_actions_from_dual_network(params, network, state, player_id):
     flat_fractions = ship_fractions.flatten()
     flat_indices = jnp.argsort(-flat_scores)[:MAX_ACTIONS]
 
-    def make_action(idx):
+    # PER-SOURCE SHIP BUDGETING (critical fix 2026-06-21).
+    # The old code vmapped make_action INDEPENDENTLY over the top-MAX_ACTIONS pairs, and
+    # each read the source's FULL ship count (source[5]) to size its fleet. When several
+    # of the top pairs share one source (always true early game, when the agent owns few
+    # planets), they ALL tried to send ~fraction*full_ships from the SAME planet. The
+    # engine applies launches sequentially with an overdraft guard, so only the FIRST
+    # fleet fired and the rest silently failed - the agent dumped its home planet into one
+    # fleet on turn 1, stranded itself at 1 weak planet, dropped to 0 actions (no planet
+    # left above the source-ship threshold), and lost. This was invisible vs other
+    # networks (same bug, symmetric -> ~50%) but fatal vs the precise agent, which budgets
+    # ships per source and never overcommits (-> the network scored exactly 0% vs precise).
+    # Fix: process the selected pairs SEQUENTIALLY via lax.scan, carrying ships already
+    # committed per source, and size each fleet against the REMAINING ships - mirroring the
+    # precise agent's `my_ships = source[5] - spent`. No more silently-dropped launches.
+    n_sources = my_planet_indices.shape[0]
+
+    def make_action(spent, idx):
         flat_idx = flat_indices[idx]
         valid = flat_scores[flat_idx] > -1e8
 
@@ -772,24 +788,18 @@ def generate_actions_from_dual_network(params, network, state, player_id):
         src_planet_idx = my_planet_indices[src_i]
         tgt_planet_idx = target_indices[tgt_i]
 
-        # Get source and target planets (already swapped)
         source = planets[src_planet_idx]
         target = planets[tgt_planet_idx]
-
-        # Get initial target (already swapped at function start)
         initial_target = initial_planets[tgt_planet_idx]
 
-        # Get ships to send using learned fraction from dual-head
-        available_ships = source[5]
+        # Ships still available at this source AFTER earlier launches this turn.
+        already_spent = spent[src_i]
+        available_ships = source[5] - already_spent
 
-        # Use ship fraction from network
         fraction = flat_fractions[flat_idx]
         ships_to_send = jnp.floor(available_ships * fraction)
-        ships_to_send = jnp.maximum(1.0, ships_to_send)  # At least 1
-        ships_to_send = jnp.minimum(ships_to_send, available_ships)  # At most available
+        ships_to_send = jnp.minimum(ships_to_send, available_ships)  # never overdraft
 
-        # Calculate interception angle using SWAPPED coordinates
-        # Pass swapped initial_planets and planet_mask for planet sweep detection
         angle, angle_valid = calculate_interception_angle(
             source, target, initial_target, ships_to_send,
             state.angular_velocity, state.step,
@@ -797,17 +807,23 @@ def generate_actions_from_dual_network(params, network, state, player_id):
             planet_mask=planet_mask
         )
 
-        # Get planet ID (not index!)
         planet_id = source[0]
+        # Require at least 1 ship AND that the source actually had ships left to give.
+        can_send = valid & angle_valid & (ships_to_send >= 1.0) & (available_ships >= 1.0)
+        ships_final = jnp.where(can_send, ships_to_send, 0.0)
 
-        # Return [planet_id, angle, ships] format expected by game engine
-        return jnp.where(
-            valid & angle_valid,
-            jnp.array([planet_id, angle, ships_to_send], dtype=jnp.float32),
+        # Record the spend so later actions from this same source see less available.
+        new_spent = spent.at[src_i].add(ships_final)
+
+        action = jnp.where(
+            can_send,
+            jnp.array([planet_id, angle, ships_final], dtype=jnp.float32),
             jnp.array([-1.0, -1.0, -1.0], dtype=jnp.float32)
         )
+        return new_spent, action
 
-    actions = jax.vmap(make_action)(jnp.arange(MAX_ACTIONS))
+    spent_init = jnp.zeros(n_sources, dtype=jnp.float32)
+    _, actions = jax.lax.scan(make_action, spent_init, jnp.arange(MAX_ACTIONS))
     return actions
 
 

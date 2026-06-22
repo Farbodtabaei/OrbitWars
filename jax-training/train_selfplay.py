@@ -69,8 +69,9 @@ class TrainingMonitor:
         """Update with new generation stats"""
         self.history.append({
             'gen': gen,
-            'mean_fitness': stats['mean_fitness'],
+            'mean_fitness': stats['mean_fitness'],   # dense margin (ES objective)
             'max_fitness': stats['max_fitness'],
+            'mean_win_rate': stats.get('mean_win_rate', 0.0),  # binary win fraction
             'win_vs_precise': stats.get('win_rate_vs_precise', None)
         })
 
@@ -152,7 +153,8 @@ class TrainingMonitor:
         report.append("TRAINING REPORT")
         report.append("="*60)
         report.append(f"Generations trained: {len(self.history)}")
-        report.append(f"Latest win rate: {latest['mean_fitness']*100:.1f}%")
+        report.append(f"Latest win rate: {latest.get('mean_win_rate', 0.0)*100:.1f}%")
+        report.append(f"Latest mean margin (fitness): {latest['mean_fitness']:+.3f}")
 
         if latest['win_vs_precise'] is not None:
             report.append(f"Win rate vs precise expansion: {latest['win_vs_precise']*100:.1f}%")
@@ -195,6 +197,9 @@ def main():
                        help='Learning rate')
     parser.add_argument('--sigma', type=float, default=0.1,
                        help='ES noise stddev')
+    parser.add_argument('--escape-sigma-mult', type=float, default=2.5,
+                       help='Auto-escape sigma multiplier when stuck (set 1.0 to disable; '
+                            'use 1.0 when warm-starting a strong agent at low sigma)')
     parser.add_argument('--adaptive-sigma', action='store_true',
                        help='Enable adaptive sigma (auto-adjust exploration based on progress)')
     parser.add_argument('--adaptive-lr', action='store_true',
@@ -275,7 +280,8 @@ def main():
         best_opponent_ratio=0.1,      # 10% against best champion
         random_opponent_ratio=0.1,    # 10% against random from pool
         precise_opponent_ratio=0.8,   # 80% against precise expansion (direct training)
-        mix_2p_4p=args.mix_players    # Train on both 2p and 4p games
+        mix_2p_4p=args.mix_players,   # Train on both 2p and 4p games
+        escape_sigma_mult=args.escape_sigma_mult
     )
 
     # Initialize monitor if enabled
@@ -408,11 +414,13 @@ def main():
         }
         training_log['generations'].append(gen_log)
 
-        # Print summary
+        # Print summary. NOTE: fitness is now the DENSE margin score in [-1,1] (the ES
+        # objective), so it is NOT a percentage - report it as a raw score. Win rate is
+        # the separate binary win fraction (mean_win_rate), reported as a percentage.
         print(f'  Time: {gen_time:.1f}s')
-        print(f'  Best fitness: {stats["max_fitness"]:.3f}')
-        print(f'  Mean fitness: {stats["mean_fitness"]:.3f}')
-        print(f'  Win rate: {stats["mean_fitness"]*100:.1f}%')
+        print(f'  Best margin (fitness): {stats["max_fitness"]:+.3f}')
+        print(f'  Mean margin (fitness): {stats["mean_fitness"]:+.3f}')
+        print(f'  Win rate: {stats.get("mean_win_rate", 0.0)*100:.1f}%')
 
         if 'opponent_pool_stats' in stats:
             opp_stats = stats['opponent_pool_stats']
@@ -453,7 +461,10 @@ def main():
         # This helps when agent doesn't pass multi-criteria but still improves
         current_vs_precise = stats.get('win_rate_vs_precise', 0.0)
         current_vs_champion = stats.get('win_rate_vs_best', 0.0)
-        current_mean_fitness = stats.get('mean_fitness', 0.0)
+        # Milestone tracks WIN RATE (human-readable %), not the dense margin fitness.
+        current_mean_fitness = stats.get('mean_win_rate', 0.0)
+        # Dense margin (the actual ES objective) drives the adaptive-sigma stagnation check.
+        current_mean_margin = stats.get('mean_fitness', 0.0)
 
         saved_milestone = False
 
@@ -496,10 +507,10 @@ def main():
 
         # Adaptive hyperparameter adjustment
         if args.adaptive_sigma or args.adaptive_lr:
-            # Track stagnation (no improvement in best fitness)
-            if current_mean_fitness > last_best_fitness + 0.01:  # Improved by >1%
+            # Track stagnation on the dense MARGIN (the ES objective), not win rate.
+            if current_mean_margin > last_best_fitness + 0.01:  # Improved by >0.01 margin
                 stagnation_counter = 0
-                last_best_fitness = current_mean_fitness
+                last_best_fitness = current_mean_margin
             else:
                 stagnation_counter += 1
 
