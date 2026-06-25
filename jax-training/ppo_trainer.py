@@ -78,27 +78,41 @@ def per_step_logp_value(params, extra, state, record):
     return jnp.sum(lp), jnp.sum(ent), vmean, active
 
 
-def collect_rollout(params, extra, seeds, roll_steps, rng):
-    """Batched rollout vs precise. Returns stacked [T, NB] arrays + per-step records and
-    states needed to recompute new log-probs in the update."""
+def collect_rollout(params, extra, opp_params_b, opp_extra_b, seeds, roll_steps, rng,
+                    selfplay_mask=None):
+    """Batched rollout. P0 is the LIVE learning agent (we collect its data). P1 is either the
+    precise agent, OR - for self-play games (selfplay_mask[i]==True) - a FROZEN PAST VERSION
+    of the agent (AlphaGo-style), whose params are given PER GAME in opp_params_b[i] /
+    opp_extra_b[i]. This is true self-play vs prior selves, NOT a symmetric current-vs-current
+    mirror (which would be a pointless identical-params match). Training data is ALWAYS P0.
+
+    params/extra:        live agent (P0), single pytree.
+    opp_params_b/extra_b: BATCHED [NB, ...] frozen-opponent params (one per game).
+    selfplay_mask:        [NB] bool; True -> P1 uses opp_params_b[i], False -> P1 = precise."""
     NB = len(seeds)
     states = [g.init_game_state(int(s), CFG) for s in seeds]
     batch = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), *states)
+    if selfplay_mask is None:
+        selfplay_mask = jnp.zeros(NB, dtype=bool)
 
     @jax.jit
-    def step_batch(batch, rng):
+    def step_batch(batch, rng, is_sp, opp_p, opp_e):
         rngs = random.split(rng, NB)
-        def one(st, r):
-            a, rec = sample_actions(params, extra, NET, st, 0, r)
+        def one(st, r, sp, op, oe):
+            r0, r1 = random.split(r)
+            # P0 = live learning agent (data collected from here)
+            a0, rec = sample_actions(params, extra, NET, st, 0, r0)
             old_lp, _, vmean, _active = per_step_logp_value(params, extra, st, rec)
-            return jnp.stack([a, precise(st, 1)]), rec, old_lp, vmean
-        acts, recs, old_lp, vmean = vmap(one)(batch, rngs)
+            # P1 opponent: precise, OR a FROZEN PAST VERSION (op/oe) for self-play games.
+            a1_precise = precise(st, 1)
+            a1_self, _ = sample_actions(op, oe, NET, st, 1, r1)
+            a1 = jnp.where(sp, a1_self, a1_precise)
+            return jnp.stack([a0, a1]), rec, old_lp, vmean
+        acts, recs, old_lp, vmean = vmap(one)(batch, rngs, is_sp, opp_p, opp_e)
         ns, term, rew = g.batch_step(batch, acts)
-        # CLIP reward to [-1.5, 1.5]. The engine reward is dense tanh(log ratio) in (-1,1)
-        # PLUS a +10 winner bonus on terminal steps. That +10 spike makes GAE returns/
-        # advantages huge -> value loss ~1000 -> the jitted optimizer diverges to NaN.
-        # The dense margin already encodes who's winning; we keep a small terminal nudge by
-        # clipping rather than zeroing. This bounds value targets and stabilizes PPO.
+        # CLIP reward to [-1.5, 1.5]. Engine reward = dense tanh(log ratio) + 10*winner;
+        # the +10 spike makes GAE returns/advantages huge -> value loss ~1000 -> NaN. The
+        # dense margin already encodes who's winning; clipping bounds value targets.
         r = jnp.clip(rew[:, 0], -1.5, 1.5)
         return ns, term, r, recs, old_lp, vmean
 
@@ -107,7 +121,7 @@ def collect_rollout(params, extra, seeds, roll_steps, rng):
     for t in range(roll_steps):
         buf_states.append(s)
         rng, k = random.split(rng)
-        ns, term, r0, recs, old_lp, vmean = step_batch(s, k)
+        ns, term, r0, recs, old_lp, vmean = step_batch(s, k, selfplay_mask, opp_params_b, opp_extra_b)
         buf_rec.append(recs); buf_oldlp.append(old_lp); buf_v.append(vmean)
         buf_r.append(r0); buf_done.append(done)
         done = done | term
@@ -164,6 +178,12 @@ def main():
     ap.add_argument('--ent-min', type=float, default=0.001)
     ap.add_argument('--ent-max', type=float, default=0.05)
     ap.add_argument('--eval-every', type=int, default=5, help='iters between eval+adapt+checkpoint')
+    ap.add_argument('--selfplay', type=float, default=0.5,
+                    help='fraction of rollout games that are self-play vs a frozen past self; rest vs precise')
+    ap.add_argument('--snapshot-every', type=int, default=5,
+                    help='capture a frozen agent snapshot into the self-play pool every N iters')
+    ap.add_argument('--pool-size', type=int, default=8,
+                    help='max frozen snapshots kept in the self-play pool (FIFO)')
     ap.add_argument('--warm-start', type=str,
                     default='/home/ftabaei/OrbitWars/weights/jax/grafted_63_to_24feat.npy')
     ap.add_argument('--eval-games', type=int, default=20)
@@ -219,17 +239,51 @@ def main():
     ent_coef = args.entropy
     best_wr = wr0
     wr_hist = [wr0]
+
+    # AlphaGo-style self-play OPPONENT POOL: frozen snapshots of PAST agent versions. Self-
+    # play games pit the LIVE agent vs a randomly-chosen frozen past self (NOT a symmetric
+    # current-vs-current mirror, which would be a pointless identical match). Seed the pool
+    # with the warm-start snapshot; add the current agent every --snapshot-every iters
+    # (capped at --pool-size, FIFO). Each snapshot is (net_params, extra) frozen at capture.
+    import copy
+    pool = [(jax.tree_util.tree_map(lambda x: x, allp['net']),
+             jax.tree_util.tree_map(lambda x: x, allp['extra']))]
+    n_sp = int(round(args.batch * args.selfplay))
+
+    def build_opponent_batch(rng_pool):
+        """Pick a frozen past version per self-play game; stack into batched [NB,...] pytrees.
+        Precise games get a placeholder (pool[0]) - unused since selfplay_mask is False there."""
+        idxs = np.array(random.randint(rng_pool, (args.batch,), 0, len(pool)))
+        nets = [pool[int(i)][0] for i in idxs]
+        exts = [pool[int(i)][1] for i in idxs]
+        opp_p = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), *nets)
+        opp_e = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), *exts)
+        return opp_p, opp_e
+
     rng = random.PRNGKey(0)
     for it in range(args.iterations):
         t0 = time.time()
         rng, rk = random.split(rng)
         seeds = np.array(random.randint(rk, (args.batch,), 0, 1_000_000))
+        # Curriculum: first n_sp games are SELF-PLAY (P1 = a frozen PAST version), rest vs
+        # precise. Self-play vs prior selves promotes general strategy over overfitting precise.
+        selfplay_mask = jnp.array([i < n_sp for i in range(args.batch)])
+        rng, poolk = random.split(rng)
+        opp_p, opp_e = build_opponent_batch(poolk)
         rng, rollk = random.split(rng)
         buf_states, buf_rec, buf_oldlp, buf_v, buf_r, buf_done = collect_rollout(
-            allp['net'], allp['extra'], seeds, args.roll, rollk)
+            allp['net'], allp['extra'], opp_p, opp_e, seeds, args.roll, rollk, selfplay_mask)
 
         R = jnp.stack(buf_r); V = jnp.stack(buf_v); D = jnp.stack(buf_done).astype(jnp.float32)
         old_lp = jnp.stack(buf_oldlp)
+        # Self-play HEALTH metric (not a progress signal - self-play is symmetric so it sits
+        # near 0/50% by construction). Mean final-step reward on self-play games: confirms
+        # they actually run and aren't all instantly dead. Avg game length too.
+        if n_sp > 0:
+            sp_final_r = float(jnp.mean(R[-1, :n_sp]))
+            sp_len = float(jnp.mean(jnp.sum(1.0 - D[:, :n_sp], axis=0)))
+        else:
+            sp_final_r, sp_len = 0.0, 0.0
         advs, returns = compute_gae(R, V, D, args.gamma, args.lam)
         adv_n = jnp.clip((advs - advs.mean()) / (advs.std() + 1e-8), -5.0, 5.0)
         returns = jnp.clip(returns, -3.0, 3.0)
@@ -273,10 +327,19 @@ def main():
                 path = f"{args.save}_vsprecise_{int(wr*100)}_iter{it+1}.npy"
                 np.save(path, np.array(flat)); tag = f" [SAVED {path}]"
             print(f"  iter {it+1}/{args.iterations}: loss={float(last_loss):.4f} "
-                  f"vs_precise={wr*100:.1f}% ent={ent_coef:.4f} ({time.time()-t0:.0f}s){tag}", flush=True)
+                  f"vs_precise={wr*100:.1f}% ent={ent_coef:.4f} pool={len(pool)} "
+                  f"sp_r={sp_final_r:+.2f} sp_len={sp_len:.0f} ({time.time()-t0:.0f}s){tag}", flush=True)
         else:
             print(f"  iter {it+1}/{args.iterations}: loss={float(last_loss):.4f} "
                   f"finite={bool(jnp.isfinite(last_loss))} ({time.time()-t0:.0f}s)", flush=True)
+
+        # Snapshot the current agent into the self-play pool every --snapshot-every iters
+        # (FIFO cap at --pool-size). These frozen past selves are the self-play opponents.
+        if n_sp > 0 and (it + 1) % args.snapshot_every == 0:
+            pool.append((jax.tree_util.tree_map(lambda x: x, allp['net']),
+                         jax.tree_util.tree_map(lambda x: x, allp['extra'])))
+            if len(pool) > args.pool_size:
+                pool.pop(0)   # FIFO: drop oldest (keep recent, stronger selves)
 
     wrf = winrate(allp['net'], allp['extra'], eval_seeds)
     print(f"\nFINAL vs precise: {wrf*100:.1f}% (init was {wr0*100:.1f}%)")
