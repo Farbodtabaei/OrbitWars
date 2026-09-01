@@ -96,8 +96,15 @@ def projected_capture_ships(state, src_idx, tgt_idx, friendly_incoming, enemy_in
     tgt_production = state.planets[tgt_idx, 6]
     est_travel_steps = estimate_travel_steps_conservative(state, src_idx, tgt_idx)
 
+    # Only OWNED planets grow during flight — the engine applies production
+    # to owned planets only (owned_mask = owner != -1). Neutral targets never
+    # produce, so projecting production-growth for them phantom-inflates the
+    # send and dumps the whole garrison to take a planet that stays empty.
+    tgt_is_neutral = state.planets[tgt_idx, 1] < -0.5
+    growth = jnp.where(tgt_is_neutral, 0.0, tgt_production * est_travel_steps)
+
     inbound_net = enemy_incoming[tgt_idx] - friendly_incoming[tgt_idx]
-    projected_defenders = tgt_ships + tgt_production * est_travel_steps + inbound_net
+    projected_defenders = tgt_ships + growth + inbound_net
     needed = jnp.floor(jnp.maximum(projected_defenders, 0.0) + 1.0)
     return jnp.minimum(needed, jnp.floor(src_ships))
 
