@@ -9,14 +9,15 @@ __pycache__/
 
 # Virtual environments
 venv/
-env/
-ENV/
 
 # Weights and model files
 weights/
 *.pth
 *.pkl
 *.ckpt
+
+immitation-training/dataset_cache.pt
+
 
 # Training outputs
 replays/

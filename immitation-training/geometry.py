@@ -100,7 +100,7 @@ def _is_trajectory_blocked_by_planets(start_x, start_y, cos_ta, sin_ta, fleet_sp
         p_init_angles = np.array([p['initial_angle'] for p in planets_only])[:, np.newaxis]
         p_radii = np.array([p['radius'] for p in planets_only])[:, np.newaxis]
         
-        # ⚠️ FIX HERE: Extract individual planet velocities instead of assuming global angular_velocity
+        # Extract individual planet velocities instead of assuming global angular_velocity
         p_velocities = np.array([p['velocity'] for p in planets_only])[:, np.newaxis]
 
         # Broadcast custom row velocities across time array segments
