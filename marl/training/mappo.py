@@ -121,45 +121,69 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
 
         active_f = t.is_active_agent.astype(jnp.float32)
         n_active = jnp.maximum(jnp.sum(active_f), 1.0)
+        # A whole player slot is "real" iff it controls at least one actionable
+        # planet this step. Dead slots (players 2/3 in a 2-player game) have
+        # is_active_agent all-False -> player_active is 0, so they contribute
+        # nothing to any loss term and are excluded from the batch averaging.
+        player_active = jnp.any(t.is_active_agent).astype(jnp.float32)
 
         ratio = jnp.exp(new_log_prob - t.old_log_prob)
         surr1 = ratio * adv
         surr2 = jnp.clip(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv
         policy_loss = -jnp.sum(jnp.minimum(surr1, surr2) * active_f) / n_active
 
-        value_pred_clipped = t.old_value + jnp.clip(new_value - t.old_value, -CLIP_EPS, CLIP_EPS)
-        value_loss_unclipped = jnp.square(new_value - ret)
-        value_loss_clipped = jnp.square(value_pred_clipped - ret)
-        value_loss = 0.5 * jnp.maximum(value_loss_unclipped, value_loss_clipped)
+        # Raw-scale value regression: `ret` is NOT normalized, so it matches
+        # the raw GAE / raw rewards that the critic's own raw outputs feed
+        # back into (scale-coherent). No value clipping — the 0.2 policy clip
+        # was meaningless against this scale and froze value updates. Masked
+        # by player_active so the critic never fits phantom players' returns.
+        value_loss = 0.5 * jnp.square(new_value - ret) * player_active
 
         entropy_bonus = jnp.sum(entropy * active_f) / n_active
 
         total = policy_loss + VALUE_COEF * value_loss - ENTROPY_COEF * entropy_bonus
-        return total, (policy_loss, value_loss, entropy_bonus)
+        return total, (policy_loss, value_loss, entropy_bonus, player_active)
 
-    losses, (p_losses, v_losses, ents) = jax.vmap(per_sample)(batch, advantages, returns)
+    losses, (p_losses, v_losses, ents, actives) = jax.vmap(per_sample)(batch, advantages, returns)
+
+    # Active-masked mean: average every term over real-player samples only.
+    # Otherwise jnp.mean over the full batch scales policy+entropy down by the
+    # ~50% dead-slot fraction (their terms are 0) while value keeps full
+    # weight, silently distorting the VALUE_COEF:policy:ENTROPY ratio.
+    n_active_samples = jnp.maximum(jnp.sum(actives), 1.0)
+    total_loss = jnp.sum(losses * actives) / n_active_samples
 
     info = {
-        "total_loss": jnp.mean(losses),
-        "policy_loss": jnp.mean(p_losses),
-        "value_loss": jnp.mean(v_losses),
-        "entropy": jnp.mean(ents),
+        "total_loss": total_loss,
+        "policy_loss": jnp.sum(p_losses * actives) / n_active_samples,
+        "value_loss": jnp.sum(v_losses * actives) / n_active_samples,
+        "entropy": jnp.sum(ents * actives) / n_active_samples,
     }
-    return jnp.mean(losses), info
+    return total_loss, info
 
 
-def normalize_advantages(advantages: jnp.ndarray, eps: float = 1e-8) -> jnp.ndarray:
-    return (advantages - jnp.mean(advantages)) / (jnp.std(advantages) + eps)
+def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
+                                 eps: float = 1e-8) -> jnp.ndarray:
+    """Standardize advantages using statistics over ACTIVE (real-player)
+    samples only, so the ~50% dead inactive-player slots don't bias the
+    mean/std applied to the real advantages. Dead entries get normalized too
+    but never contribute to any loss term (see ppo_loss's player_active mask).
 
-
-def normalize_returns(returns: jnp.ndarray, eps: float = 1e-8) -> jnp.ndarray:
-    return (returns - jnp.mean(returns)) / (jnp.std(returns) + eps)
+    NOTE: returns are deliberately NOT normalized — the value head regresses
+    raw returns to stay scale-coherent with raw GAE / raw rewards."""
+    mask_f = mask.astype(jnp.float32)
+    n = jnp.maximum(jnp.sum(mask_f), 1.0)
+    mean = jnp.sum(advantages * mask_f) / n
+    var = jnp.sum(jnp.square(advantages - mean) * mask_f) / n
+    return (advantages - mean) / (jnp.sqrt(var) + eps)
 
 
 def ppo_update_step(model, params, opt_state, optimizer, batch: Transition,
                      advantages: jnp.ndarray, returns: jnp.ndarray):
-    advantages = normalize_advantages(advantages)
-    returns = normalize_returns(returns)
+    # Single, active-masked advantage normalization (the only one in the
+    # pipeline now — the redundant global pass in train.py was removed).
+    player_active = jnp.any(batch.is_active_agent, axis=-1)
+    advantages = normalize_advantages_masked(advantages, player_active)
     grad_fn = jax.value_and_grad(ppo_loss, argnums=1, has_aux=True)
     (loss, info), grads = grad_fn(model, params, batch, advantages, returns)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)

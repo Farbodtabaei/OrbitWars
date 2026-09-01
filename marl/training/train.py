@@ -26,7 +26,7 @@ from models.policy_network import ActorCritic, TRUNK_HIDDEN
 from training.rollout import act_for_all_players
 from training.reward import compute_all_player_rewards, is_elimination_terminal
 from physics.forecast import run_discounted_forecast
-from training.mappo import Transition, compute_gae, ppo_update_step, normalize_advantages
+from training.mappo import Transition, compute_gae, ppo_update_step
 
 # ============================================================
 # Hyperparameters
@@ -281,7 +281,8 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
         advantages, returns = compute_all_gae(rollout, final_values)
 
         flat_rollout, flat_advantages, flat_returns = flatten_batch(rollout, advantages, returns)
-        flat_advantages = normalize_advantages(flat_advantages)
+        # Advantages are normalized once, active-masked, inside ppo_update_step
+        # (not here) so the ~50% dead inactive-player slots don't bias the stats.
 
         batch_size = flat_advantages.shape[0]
         minibatch_size = batch_size // num_minibatches

@@ -19,7 +19,7 @@ from training.train import (
     reset_one_env, build_model_and_params, collect_rollout, bootstrap_values,
     compute_all_gae, flatten_batch,
 )
-from training.mappo import ppo_update_step, normalize_advantages
+from training.mappo import ppo_update_step
 from training.config import FORECAST_STEPS
 
 CHECK_NUM_ENVS = 64
@@ -86,7 +86,7 @@ def run():
         "flatten_batch",
         lambda: jax.jit(flatten_batch)(rollout, advantages, returns)
     )
-    flat_advantages = normalize_advantages(flat_advantages)
+    # Advantages are normalized (active-masked) inside ppo_update_step now.
 
     batch_size = flat_advantages.shape[0]
     minibatch_size = batch_size // CHECK_NUM_MINIBATCHES
