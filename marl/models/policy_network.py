@@ -23,7 +23,9 @@ from training.config import (
 
 TRUNK_HIDDEN = (128, 128, 128)
 CRITIC_HIDDEN = (128, 128, 128)
+COMA_HIDDEN = (128, 128, 128)
 ATTN_HEADS = 4
+ACTION_ENC_DIM = 64   # width of each planet's chosen-action encoding (COMA)
 
 
 class SourceSelfAttention(nn.Module):
@@ -102,6 +104,29 @@ class Critic(nn.Module):
         return nn.Dense(1)(x).squeeze(-1)  # scalar value
 
 
+class ComaCritic(nn.Module):
+    """COMA counterfactual Q-critic. For each source planet i, outputs a
+    Q-value over its MAX_VISIBLE_TARGETS candidate target slots, conditioned on
+    the global board summary AND an encoding of every OTHER planet's chosen
+    action (leave-one-out). Because it emits Q for ALL of planet i's candidate
+    slots in one pass, the counterfactual baseline E_pi[Q_i] is a single cheap
+    dot product per planet. No softmax/masking inside -> NaN-free even on
+    invalid / dead slots (they simply never enter the loss)."""
+    hidden_dims: tuple = COMA_HIDDEN
+
+    @nn.compact
+    def __call__(self, enriched, others_context, pooled_summary):
+        # enriched: (P, T, 2H); others_context: (P, D); pooled_summary: (2*NUM_FEATURES,)
+        p, t, _ = enriched.shape
+        oc = jnp.broadcast_to(others_context[:, None, :], (p, t, others_context.shape[-1]))
+        ps = jnp.broadcast_to(pooled_summary[None, None, :], (p, t, pooled_summary.shape[-1]))
+        x = jnp.concatenate([enriched, oc, ps], axis=-1)  # (P, T, 2H+D+2F)
+        for h in self.hidden_dims:
+            x = nn.Dense(h)(x)
+            x = nn.relu(x)
+        return nn.Dense(1)(x).squeeze(-1)  # (P, T)
+
+
 class ActorCritic(nn.Module):
     def setup(self):
         self.trunk = CandidateTrunk()
@@ -109,6 +134,8 @@ class ActorCritic(nn.Module):
         self.value_head = ValueCategoryHead()
         self.ship_head = ShipActionHead()
         self.critic = Critic()
+        self.action_encoder = nn.Dense(ACTION_ENC_DIM)
+        self.coma_critic = ComaCritic()
 
     def __call__(self, candidate_features, candidate_mask, capture_legal_mask,
                  pooled_summary_for_critic, source_active_mask):
@@ -152,9 +179,26 @@ class ActorCritic(nn.Module):
         ], axis=-1)
         return jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
 
+    def coma_q(self, enriched, pooled_summary, sampled_cand_slot, ship_action, source_active_mask):
+        """Per-planet Q over candidate target slots for COMA credit. Called
+        AFTER sampling (needs every planet's chosen target+ship). Deterministic
+        from stored tensors, so it reconstructs identically at recompute time.
+
+        enriched: (P, T, 2H) from __call__; sampled_cand_slot/ship_action: (P,);
+        source_active_mask: (P,) bool. Returns Q: (P, T)."""
+        sel = jnp.take_along_axis(
+            enriched, sampled_cand_slot[:, None, None], axis=1
+        ).squeeze(1)  # (P, 2H): the chosen-target embedding per planet
+        ship_oh = jax.nn.one_hot(ship_action, NUM_SHIP_ACTIONS)  # (P, 4)
+        enc = self.action_encoder(jnp.concatenate([sel, ship_oh], axis=-1))  # (P, D)
+        # Zero inactive planets so they don't pollute the leave-one-out sum.
+        enc = enc * source_active_mask[:, None].astype(jnp.float32)
+        others_context = jnp.sum(enc, axis=0)[None, :] - enc  # (P, D) leave-one-out
+        return self.coma_critic(enriched, others_context, pooled_summary)  # (P, T)
+
     def init_all(self, candidate_features, candidate_mask, capture_legal_mask,
                  pooled_summary_for_critic, selected_embedding, capture_legal,
-                 source_active_mask):
+                 source_active_mask, sampled_cand_slot, ship_action):
         """
         INIT-ONLY helper: exercises both __call__ and ship_action_logits in a
         single traced call, so model.init(..., method=model.init_all) creates
@@ -171,7 +215,12 @@ class ActorCritic(nn.Module):
         call_out = self.__call__(candidate_features, candidate_mask, capture_legal_mask,
                                   pooled_summary_for_critic, source_active_mask)
         ship_out = self.ship_action_logits(selected_embedding, capture_legal)
-        return call_out, ship_out
+        # Trace coma_q so action_encoder + coma_critic params are created too
+        # (else model.apply(method=coma_q) raises ScopeParamNotFoundError).
+        enriched = call_out[2]
+        q_out = self.coma_q(enriched, pooled_summary_for_critic,
+                            sampled_cand_slot, ship_action, source_active_mask)
+        return call_out, ship_out, q_out
 
 
 def build_pooled_summary(features_full: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:

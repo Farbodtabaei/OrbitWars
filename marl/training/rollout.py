@@ -221,6 +221,25 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
 
     log_probs = jnp.where(is_active_agent, target_log_prob + ship_log_prob, 0.0)
 
+    # --- COMA counterfactual per-planet advantage (target-choice dimension) ---
+    # Q over each planet's candidate target slots, conditioned on the global
+    # summary + a leave-one-out encoding of every OTHER planet's chosen action.
+    # baseline = E_pi[Q] marginalizes THIS planet's target choice; the advantage
+    # Q_chosen - baseline is high only when this planet's specific target beat
+    # what it would have done on average given its siblings' actions -> teaches
+    # division of labor. Precomputed from behavior-policy params and stored as a
+    # fixed advantage (like the V-based advantage), so no gradient flows through it.
+    coma_q = model.apply(
+        params, embeddings, pooled_summary, sampled_cand_slot, ship_action,
+        is_active_agent, method=model.coma_q,
+    )  # (MAX_PLANETS, MAX_VISIBLE_TARGETS)
+    target_probs = jax.nn.softmax(target_score, axis=-1)  # invalid slots ~0 (finfo.min sentinel)
+    coma_baseline = jnp.sum(target_probs * coma_q, axis=-1)  # (MAX_PLANETS,)
+    coma_q_chosen = jnp.take_along_axis(
+        coma_q, sampled_cand_slot[:, None], axis=1
+    ).squeeze(-1)  # (MAX_PLANETS,)
+    coma_adv = jnp.where(is_active_agent, coma_q_chosen - coma_baseline, 0.0)
+
     ships_to_send = jax.vmap(resolve_ship_count, in_axes=(None, 0, 0, 0, None, None))(
         state, jnp.arange(MAX_PLANETS), sampled_target_idx, ship_action,
         friendly_incoming, enemy_incoming,
@@ -258,6 +277,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         is_active_agent=is_active_agent,
         old_log_prob=log_probs,
         old_value=state_value,
+        old_coma_adv=coma_adv,
         sampled_tgt_is_mine=sampled_tgt_is_mine,
     )
 
@@ -317,6 +337,7 @@ def step_env_and_collect_transitions(model, params, state, num_agents, rng):
             is_active_agent=transition_data["is_active_agent"][player_idx],
             old_log_prob=transition_data["old_log_prob"][player_idx],
             old_value=transition_data["old_value"][player_idx],
+            old_coma_adv=transition_data["old_coma_adv"][player_idx],
             sampled_tgt_is_mine=transition_data["sampled_tgt_is_mine"][player_idx],
             reward=rewards[player_idx],
             done=terminated,
