@@ -27,6 +27,7 @@ from training.rollout import act_for_all_players
 from training.reward import compute_all_player_rewards, is_elimination_terminal
 from physics.forecast import run_discounted_forecast
 from training.mappo import Transition, compute_gae, ppo_update_step
+from training.metrics import compute_double_targeting, compute_termination_stats
 
 # ============================================================
 # Hyperparameters
@@ -210,12 +211,29 @@ def step_one_env(model, params, state, rng):
 
     transitions = jax.vmap(make_transition)(jnp.arange(MAX_AGENTS))
 
+    # --- diagnostic metrics (do not feed PPO) ---
+    redundant_launches, total_launches = compute_double_targeting(
+        transition_data["sampled_target_idx"], transition_data["can_launch"]
+    )
+    terminated_f, elim_f, elim_frac_left = compute_termination_stats(
+        terminated, elimination, raw_next_state.step, raw_next_state.episode_steps
+    )
+    step_metrics = {
+        "large_attempted": large_attempted,
+        "large_succeeded": large_succeeded,
+        "redundant_launches": redundant_launches,
+        "total_launches": total_launches,
+        "terminated": terminated_f,
+        "elim_terminated": elim_f,
+        "elim_frac_left": elim_frac_left,
+    }
+
     reset_state = reset_one_env(reset_rng)
     next_state = jax.tree_util.tree_map(
         lambda r, raw: jnp.where(terminated, r, raw), reset_state, raw_next_state,
     )
 
-    return next_state, transitions, rng, large_attempted, large_succeeded
+    return next_state, transitions, rng, step_metrics
 
 
 def collect_rollout(model, params, states, rngs):
@@ -223,13 +241,14 @@ def collect_rollout(model, params, states, rngs):
 
     def scan_body(carry, _):
         states, rngs = carry
-        next_states, transitions, next_rngs, large_attempted, large_succeeded = vmapped_step(model, params, states, rngs)
-        return (next_states, next_rngs), (transitions, large_attempted, large_succeeded)
+        next_states, transitions, next_rngs, step_metrics = vmapped_step(model, params, states, rngs)
+        return (next_states, next_rngs), (transitions, step_metrics)
 
-    (final_states, final_rngs), (rollout, large_attempted, large_succeeded) = jax.lax.scan(
+    (final_states, final_rngs), (rollout, rollout_metrics) = jax.lax.scan(
         scan_body, (states, rngs), xs=None, length=ROLLOUT_STEPS
     )
-    return final_states, rollout, final_rngs, large_attempted, large_succeeded
+    # rollout_metrics: dict of arrays each shaped (ROLLOUT_STEPS, NUM_ENVS).
+    return final_states, rollout, final_rngs, rollout_metrics
 
 
 def bootstrap_values(model, params, states):
@@ -283,7 +302,7 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
     fixed for the whole training run).
     """
     def train_step(params, opt_state, states, rngs, shuffle_rng):
-        states, rollout, rngs, large_attempted, large_succeeded = collect_rollout(model, params, states, rngs)
+        states, rollout, rngs, rollout_metrics = collect_rollout(model, params, states, rngs)
         final_values = bootstrap_values(model, params, states)
         advantages, returns = compute_all_gae(rollout, final_values)
 
@@ -329,7 +348,7 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
         last_info = jax.tree_util.tree_map(lambda x: x[-1, -1], all_infos)
         mean_info = jax.tree_util.tree_map(lambda x: jnp.mean(x), all_infos)
 
-        return params, opt_state, states, rngs, rollout, last_info, mean_info, large_attempted, large_succeeded
+        return params, opt_state, states, rngs, rollout, last_info, mean_info, rollout_metrics
 
     return jax.jit(train_step)
 
@@ -381,7 +400,7 @@ def train():
         t0 = time.time()
         shuffle_rng_master, shuffle_rng = jax.random.split(shuffle_rng_master)
 
-        params, opt_state, states, step_rngs, rollout, last_info, mean_info, large_attempted_per_step, large_succeeded_per_step = train_step_fn(
+        params, opt_state, states, step_rngs, rollout, last_info, mean_info, rollout_metrics = train_step_fn(
             params, opt_state, states, step_rngs, shuffle_rng
         )
         jax.block_until_ready(params)
@@ -393,6 +412,21 @@ def train():
             rollout.ship_action[rollout.is_active_agent], length=4  # HALF, ALL, CAPTURE, WAIT
         )
         total_active = jnp.maximum(jnp.sum(ship_action_counts), 1)
+
+        # --- cooperation + early-win diagnostics (aggregated over the rollout) ---
+        total_terminations = jnp.maximum(jnp.sum(rollout_metrics["terminated"]), 1.0)
+        total_eliminations = jnp.sum(rollout_metrics["elim_terminated"])
+        total_launches = jnp.maximum(jnp.sum(rollout_metrics["total_launches"]), 1.0)
+        # early_win_rate: of games that FINISHED this rollout, the fraction won
+        # by elimination (a wipe) rather than dragging to timeout.
+        early_win_rate = float(total_eliminations / total_terminations)
+        # elim_earliness: mean fraction of the clock still left at the wipe.
+        elim_earliness = float(
+            jnp.sum(rollout_metrics["elim_frac_left"]) / jnp.maximum(total_eliminations, 1.0)
+        )
+        # double_target_frac: fraction of launched fleets that redundantly piled
+        # onto a target a sibling planet already launched at (COMA should shrink this).
+        double_target_frac = float(jnp.sum(rollout_metrics["redundant_launches"]) / total_launches)
 
         wandb.log({
             "total_loss": float(mean_info["total_loss"]),
@@ -406,11 +440,14 @@ def train():
             "ship_action_all_frac": float(ship_action_counts[1] / total_active),
             "ship_action_capture_frac": float(ship_action_counts[2] / total_active),
             "ship_action_wait_frac": float(ship_action_counts[3] / total_active),
-            "large_capture_attempted": float(jnp.sum(large_attempted_per_step)),  # summed over the whole rollout
-            "large_capture_succeeded": float(jnp.sum(large_succeeded_per_step)),
+            "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),  # summed over the whole rollout
+            "large_capture_succeeded": float(jnp.sum(rollout_metrics["large_succeeded"])),
             "large_capture_success_rate": float(
-                jnp.sum(large_succeeded_per_step) / jnp.maximum(jnp.sum(large_attempted_per_step), 1.0)
+                jnp.sum(rollout_metrics["large_succeeded"]) / jnp.maximum(jnp.sum(rollout_metrics["large_attempted"]), 1.0)
             ),
+            "early_win_rate": early_win_rate,
+            "elim_earliness": elim_earliness,
+            "double_target_frac": double_target_frac,
         }, step=iteration)
 
         print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "

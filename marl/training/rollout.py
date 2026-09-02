@@ -279,6 +279,11 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         old_value=state_value,
         old_coma_adv=coma_adv,
         sampled_tgt_is_mine=sampled_tgt_is_mine,
+        # Diagnostic-only (not consumed by PPO): the concrete target planet each
+        # source chose + whether it actually launched, for the double-targeting
+        # metric. Extra dict keys are ignored by every make_transition builder.
+        sampled_target_idx=sampled_target_idx,
+        can_launch=can_launch,
     )
 
     return action_block, transition_data
