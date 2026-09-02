@@ -78,11 +78,14 @@ def build_model_and_params(rng):
     dummy_selected_embedding = jnp.zeros((MAX_PLANETS, 2 * hidden_dim))
     dummy_capture_legal = jnp.zeros((MAX_PLANETS,), dtype=bool)
     dummy_source_active_mask = jnp.zeros((MAX_PLANETS,), dtype=bool)
+    dummy_sampled_cand_slot = jnp.zeros((MAX_PLANETS,), dtype=jnp.int32)
+    dummy_ship_action = jnp.zeros((MAX_PLANETS,), dtype=jnp.int32)
 
     params = model.init(
         rng,
         dummy_candidate_features, dummy_candidate_mask, dummy_capture_legal_mask, dummy_pooled_summary,
         dummy_selected_embedding, dummy_capture_legal, dummy_source_active_mask,
+        dummy_sampled_cand_slot, dummy_ship_action,
         method=model.init_all,
     )
     return model, params
@@ -199,6 +202,7 @@ def step_one_env(model, params, state, rng):
             is_active_agent=transition_data["is_active_agent"][player_idx],
             old_log_prob=transition_data["old_log_prob"][player_idx],
             old_value=transition_data["old_value"][player_idx],
+            old_coma_adv=transition_data["old_coma_adv"][player_idx],
             sampled_tgt_is_mine=transition_data["sampled_tgt_is_mine"][player_idx],
             reward=rewards[player_idx],
             done=terminated,
@@ -283,11 +287,15 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
         final_values = bootstrap_values(model, params, states)
         advantages, returns = compute_all_gae(rollout, final_values)
 
-        flat_rollout, flat_advantages, flat_returns = flatten_batch(rollout, advantages, returns)
-        # Advantages are normalized once, active-masked, inside ppo_update_step
-        # (not here) so the ~50% dead inactive-player slots don't bias the stats.
+        flat_rollout, _flat_team_adv, flat_returns = flatten_batch(rollout, advantages, returns)
+        # The POLICY advantage is the PER-PLANET COMA advantage carried on the
+        # transition (flat_rollout.old_coma_adv, shape (BATCH, MAX_PLANETS)),
+        # NOT the scalar team GAE advantage — the latter is now used only for
+        # the team value target `flat_returns`. COMA advantages are normalized
+        # once, active-planet-masked, inside ppo_update_step.
+        flat_advantages = flat_rollout.old_coma_adv
 
-        batch_size = flat_advantages.shape[0]
+        batch_size = flat_returns.shape[0]
         minibatch_size = batch_size // num_minibatches
 
         def epoch_body(carry, epoch_rng):
@@ -390,6 +398,7 @@ def train():
             "total_loss": float(mean_info["total_loss"]),
             "policy_loss": float(mean_info["policy_loss"]),
             "value_loss": float(mean_info["value_loss"]),
+            "q_loss": float(mean_info["q_loss"]),
             "entropy": float(mean_info["entropy"]),
             "mean_reward": mean_reward,
             "iteration_time_s": elapsed,

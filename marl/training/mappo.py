@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 CLIP_EPS = 0.2
 VALUE_COEF = 0.5
+Q_COEF = 0.5          # weight of the COMA Q-critic regression loss
 ENTROPY_COEF = 0.01
 GAE_LAMBDA = 0.95
 GAMMA = 0.99
@@ -22,7 +23,8 @@ class Transition(NamedTuple):
     ship_action: jnp.ndarray                 # (MAX_PLANETS,) int32
     is_active_agent: jnp.ndarray              # (MAX_PLANETS,) bool
     old_log_prob: jnp.ndarray                  # (MAX_PLANETS,) float32
-    old_value: jnp.ndarray                       # () float32
+    old_value: jnp.ndarray                       # () float32 — scalar team V (temporal credit)
+    old_coma_adv: jnp.ndarray                     # (MAX_PLANETS,) float32 — per-planet COMA advantage
     sampled_tgt_is_mine: jnp.ndarray               # (MAX_PLANETS,) bool
     reward: jnp.ndarray                              # () float32
     done: jnp.ndarray                                  # () bool
@@ -104,23 +106,36 @@ def recompute_log_probs_and_value(model, params, t: Transition):
 
     new_log_prob = jnp.where(t.is_active_agent, target_log_prob + ship_log_prob, 0.0)
     entropy = jnp.where(t.is_active_agent, target_entropy + ship_entropy, 0.0)
-    return new_log_prob, new_value, entropy
+
+    # COMA Q for the actually-taken target of each planet. Deterministic from
+    # stored tensors, so others_context reconstructs exactly as at act-time.
+    # This is regressed toward the team return (raw), giving the Q-critic a
+    # per-planet target while the counterfactual advantage was fixed at rollout.
+    coma_q = model.apply(
+        params, embeddings, t.pooled_summary, t.sampled_cand_slot, t.ship_action,
+        t.is_active_agent, method=model.coma_q,
+    )  # (MAX_PLANETS, MAX_VISIBLE_TARGETS)
+    q_chosen = jnp.take_along_axis(
+        coma_q, t.sampled_cand_slot[..., None], axis=-1
+    ).squeeze(-1)  # (MAX_PLANETS,)
+    return new_log_prob, new_value, entropy, q_chosen
 
 
 def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns: jnp.ndarray):
     """
     batch: Transition with leading axis (BATCH,) over flattened (env, player, step).
-    advantages, returns: (BATCH,) — pre-normalized by the caller.
+    advantages: (BATCH, MAX_PLANETS) — PER-PLANET COMA advantage, pre-normalized
+      (active-masked) by the caller.
+    returns: (BATCH,) — team return G_t (raw, NOT normalized). Both the scalar
+      team critic V and the per-planet COMA Q-head regress this same target.
 
-    NOTE: no capture-attribution / tactic-specific bonus term here — the
-    objective is deliberately just the clipped policy loss + value loss +
-    entropy bonus, per the decision to avoid biasing which strategy PPO
-    converges to.
+    Objective = clipped per-planet policy loss + scalar V loss + COMA Q loss +
+    entropy bonus. No tactic-specific bonus term (avoids biasing strategy).
     """
     def per_sample(t: Transition, adv, ret):
-        new_log_prob, new_value, entropy = recompute_log_probs_and_value(model, params, t)
+        new_log_prob, new_value, entropy, q_chosen = recompute_log_probs_and_value(model, params, t)
 
-        active_f = t.is_active_agent.astype(jnp.float32)
+        active_f = t.is_active_agent.astype(jnp.float32)          # (MAX_PLANETS,)
         n_active = jnp.maximum(jnp.sum(active_f), 1.0)
         # A whole player slot is "real" iff it controls at least one actionable
         # planet this step. Dead slots (players 2/3 in a 2-player game) have
@@ -128,29 +143,35 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
         # nothing to any loss term and are excluded from the batch averaging.
         player_active = jnp.any(t.is_active_agent).astype(jnp.float32)
 
-        ratio = jnp.exp(new_log_prob - t.old_log_prob)
-        surr1 = ratio * adv
+        # Per-planet surrogate: each planet's ratio is weighted by ITS OWN COMA
+        # advantage `adv[i]` (not one shared scalar) -> per-planet credit.
+        ratio = jnp.exp(new_log_prob - t.old_log_prob)           # (MAX_PLANETS,)
+        surr1 = ratio * adv                                       # adv: (MAX_PLANETS,)
         surr2 = jnp.clip(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv
         policy_loss = -jnp.sum(jnp.minimum(surr1, surr2) * active_f) / n_active
 
-        # Raw-scale value regression: `ret` is NOT normalized, so it matches
-        # the raw GAE / raw rewards that the critic's own raw outputs feed
-        # back into (scale-coherent). No value clipping — the 0.2 policy clip
-        # was meaningless against this scale and froze value updates. Masked
-        # by player_active so the critic never fits phantom players' returns.
+        # Scalar team-value regression (temporal credit). Raw `ret`, no clip,
+        # masked by player_active so the critic never fits phantom players.
         value_loss = 0.5 * jnp.square(new_value - ret) * player_active
+
+        # COMA Q-critic regression: each active planet's taken-action Q -> the
+        # same raw team return. Masked/averaged over active planets only.
+        q_loss = 0.5 * jnp.sum(jnp.square(q_chosen - ret) * active_f) / n_active
 
         entropy_bonus = jnp.sum(entropy * active_f) / n_active
 
-        total = policy_loss + VALUE_COEF * value_loss - ENTROPY_COEF * entropy_bonus
-        return total, (policy_loss, value_loss, entropy_bonus, player_active)
+        total = (policy_loss + VALUE_COEF * value_loss + Q_COEF * q_loss
+                 - ENTROPY_COEF * entropy_bonus)
+        return total, (policy_loss, value_loss, q_loss, entropy_bonus, player_active)
 
-    losses, (p_losses, v_losses, ents, actives) = jax.vmap(per_sample)(batch, advantages, returns)
+    losses, (p_losses, v_losses, q_losses, ents, actives) = jax.vmap(per_sample)(
+        batch, advantages, returns
+    )
 
     # Active-masked mean: average every term over real-player samples only.
     # Otherwise jnp.mean over the full batch scales policy+entropy down by the
     # ~50% dead-slot fraction (their terms are 0) while value keeps full
-    # weight, silently distorting the VALUE_COEF:policy:ENTROPY ratio.
+    # weight, silently distorting the loss-term ratio.
     n_active_samples = jnp.maximum(jnp.sum(actives), 1.0)
     total_loss = jnp.sum(losses * actives) / n_active_samples
 
@@ -158,6 +179,7 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
         "total_loss": total_loss,
         "policy_loss": jnp.sum(p_losses * actives) / n_active_samples,
         "value_loss": jnp.sum(v_losses * actives) / n_active_samples,
+        "q_loss": jnp.sum(q_losses * actives) / n_active_samples,
         "entropy": jnp.sum(ents * actives) / n_active_samples,
     }
     return total_loss, info
@@ -165,13 +187,14 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
 
 def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
                                  eps: float = 1e-8) -> jnp.ndarray:
-    """Standardize advantages using statistics over ACTIVE (real-player)
-    samples only, so the ~50% dead inactive-player slots don't bias the
-    mean/std applied to the real advantages. Dead entries get normalized too
-    but never contribute to any loss term (see ppo_loss's player_active mask).
+    """Standardize the PER-PLANET COMA advantages using statistics over ACTIVE
+    PLANET entries only (mask is (BATCH, MAX_PLANETS) = is_active_agent), so
+    inactive planets and dead player slots don't bias the mean/std applied to
+    real per-planet advantages. Inactive entries get normalized too but never
+    contribute to any loss term (see ppo_loss's active_f mask).
 
-    NOTE: returns are deliberately NOT normalized — the value head regresses
-    raw returns to stay scale-coherent with raw GAE / raw rewards."""
+    NOTE: returns are deliberately NOT normalized — V and the COMA Q-head both
+    regress raw returns to stay scale-coherent with raw GAE / raw rewards."""
     mask_f = mask.astype(jnp.float32)
     n = jnp.maximum(jnp.sum(mask_f), 1.0)
     mean = jnp.sum(advantages * mask_f) / n
@@ -181,10 +204,9 @@ def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
 
 def ppo_update_step(model, params, opt_state, optimizer, batch: Transition,
                      advantages: jnp.ndarray, returns: jnp.ndarray):
-    # Single, active-masked advantage normalization (the only one in the
-    # pipeline now — the redundant global pass in train.py was removed).
-    player_active = jnp.any(batch.is_active_agent, axis=-1)
-    advantages = normalize_advantages_masked(advantages, player_active)
+    # Per-planet COMA advantage, normalized once over active-planet entries.
+    # advantages: (BATCH, MAX_PLANETS); mask matches on is_active_agent.
+    advantages = normalize_advantages_masked(advantages, batch.is_active_agent)
     grad_fn = jax.value_and_grad(ppo_loss, argnums=1, has_aux=True)
     (loss, info), grads = grad_fn(model, params, batch, advantages, returns)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)
