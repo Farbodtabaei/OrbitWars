@@ -11,8 +11,14 @@ from training.config import (
     MAX_PLANETS, MAX_AGENTS, MAX_PRODUCTION, MAX_STEPS, CENTER, BOARD_SIZE,
     ROTATION_RADIUS_LIMIT, MAX_DISTANCE, NUM_OWNERSHIP_FEATURES,
     NUM_SCALAR_FEATURES, NUM_FEATURES, COMET_PROXIMITY_THRESH,
+    FORECAST_GAMMA, FORECAST_STEPS,
 )
 from physics.physics_masking_jax import predict_all_fleet_arrivals
+
+# Theoretical max of forecast_instability = sum of per-step discounts (its
+# per-step increment owner_changed is 0/1), so dividing by this bounds the
+# channel to [0,1]. Kept in lockstep with the forecast constants.
+_INSTABILITY_MAX = float(jnp.sum(FORECAST_GAMMA ** jnp.arange(1, FORECAST_STEPS + 1)))
 
 
 def _relative_ownership_onehot(owner, self_player, num_agents):
@@ -128,7 +134,7 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     clamped_ships = jnp.maximum(f_ships_to_send, 2.0)
     matrix_speed = 1.0 + 5.0 * (jnp.log(clamped_ships) / jnp.log(1000.0)) ** 1.5
     matrix_travel_steps = matrix_dist / matrix_speed
-    matrix_travel_time_norm = matrix_travel_steps / 50.0
+    matrix_travel_time_norm = jnp.clip(matrix_travel_steps / 50.0, 0.0, 1.0)
 
     tgt_prod = production[None, :]
     tgt_ships_row = ships[None, :]
@@ -142,8 +148,13 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
         is_my_planet_row | is_enemy_planet_row, tgt_ships_row + growth_while_flying, tgt_ships_row,
     )
 
-    matrix_safe_ship_ratio = jnp.log((src_ships + 1.0) / (simulated_target_garrison + 1.0))
-    matrix_production_ratio = production[:, None] / jnp.maximum(tgt_prod, 1.0)
+    # tanh-squash the log ship ratio (raw range ~±7) into [-1, 1] so it no
+    # longer dominates the trunk's first layer / max-pool over its ~[0,1] peers.
+    matrix_safe_ship_ratio = jnp.tanh(
+        jnp.log((src_ships + 1.0) / (simulated_target_garrison + 1.0))
+    )
+    # ratio of source/target production is in [0, MAX_PRODUCTION]; /MAX_PRODUCTION -> [0,1].
+    matrix_production_ratio = (production[:, None] / jnp.maximum(tgt_prod, 1.0)) / MAX_PRODUCTION
 
     net_enemy_threat_tgt = jnp.maximum(enemy_incoming[None, :] - friendly_incoming[None, :], 0.0)
     target_defensibility = jnp.where(
@@ -151,7 +162,8 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
         tgt_ships_row / jnp.maximum(tgt_ships_row + net_enemy_threat_tgt, 1e-3), 0.5,
     )
     target_threat = jnp.minimum(net_enemy_threat_tgt / (tgt_ships_row + 1.0), 1.0)
-    target_capture_value = tgt_prod / jnp.maximum(tgt_ships_row + 1.0, 1.0)
+    # tgt_prod/(ships+1) is in [0, MAX_PRODUCTION]; /MAX_PRODUCTION -> [0,1].
+    target_capture_value = (tgt_prod / jnp.maximum(tgt_ships_row + 1.0, 1.0)) / MAX_PRODUCTION
     target_ships_abs = jnp.minimum(tgt_ships_row / 500.0, 1.0)
 
     # FIXED: bounded by total contestable (enemy+neutral) ships, not enemy-only
@@ -162,10 +174,10 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     dx_p, dy_p = x - CENTER, y - CENTER
     pr = jnp.hypot(dx_p, dy_p)
     is_static_planet = ((pr + planets[:, 4]) >= ROTATION_RADIUS_LIMIT) & planet_mask
-    matrix_uncertainty = jnp.where(
+    matrix_uncertainty = jnp.clip(jnp.where(
         jnp.broadcast_to(is_static_planet[None, :], (MAX_PLANETS, MAX_PLANETS)),
         0.0, (state.angular_velocity * matrix_travel_steps) / jnp.pi,
-    )
+    ), 0.0, 1.0)
 
     source_ships_abs = jnp.minimum(src_ships / 500.0, 1.0)
     net_enemy_threat_src = jnp.maximum(enemy_incoming[:, None] - friendly_incoming[:, None], 0.0)
@@ -213,7 +225,10 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     # future signal per potential target); fleet_loss_risk is a source-side
     # property (my own fleets launched from here, predicted attrition).
     matrix_dist_rank_norm = jnp.argsort(jnp.argsort(matrix_dist, axis=1), axis=1).astype(jnp.float32) / jnp.maximum(1.0, MAX_PLANETS - 1)
-    forecast_instability_row = jnp.broadcast_to(forecast_instability[None, :], (MAX_PLANETS, MAX_PLANETS))
+    forecast_instability_row = jnp.broadcast_to(
+        jnp.clip(forecast_instability[None, :] / _INSTABILITY_MAX, 0.0, 1.0),
+        (MAX_PLANETS, MAX_PLANETS),
+    )
     forecast_loss_risk_col = jnp.broadcast_to(
         jnp.minimum(forecast_fleet_loss_risk[:, None] / 200.0, 1.0), (MAX_PLANETS, MAX_PLANETS)
     )
