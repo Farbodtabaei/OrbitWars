@@ -108,10 +108,8 @@ SHIP_VALUE_COEF = 1.0
 SHIP_VALUE_NORM = 50.0        # normalizes ship-count deltas to a reasonable RL reward scale
 PLANET_COUNT_COEF = 0.65 # was 0.5
 PRODUCTION_COEF = 0.2
+
 STEP_PENALTY = 0.003           # small constant per-step cost, encourages decisive play
-TERMINAL_WIN_REWARD = 25.0 # was 20
-TERMINAL_LOSS_REWARD = -10.0
-TERMINAL_TIE_REWARD = 0.0
 DENIAL_COEF = 0.65 # was 0.5
 REINFORCEMENT_BONUS_COEF = 0.0 # was 0.3 
 REINFORCEMENT_WASTE_PENALTY_COEF = 0.0 # was 0.5
