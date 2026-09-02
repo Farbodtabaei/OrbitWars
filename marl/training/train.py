@@ -73,13 +73,16 @@ def build_model_and_params(rng):
     dummy_candidate_mask = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
     dummy_capture_legal_mask = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
     dummy_pooled_summary = jnp.zeros((2 * NUM_FEATURES,))
-    dummy_selected_embedding = jnp.zeros((MAX_PLANETS, hidden_dim))
+    # selected_embedding is now 2*hidden_dim wide: trunk embedding concatenated
+    # with the attended source-context (see ActorCritic.__call__).
+    dummy_selected_embedding = jnp.zeros((MAX_PLANETS, 2 * hidden_dim))
     dummy_capture_legal = jnp.zeros((MAX_PLANETS,), dtype=bool)
+    dummy_source_active_mask = jnp.zeros((MAX_PLANETS,), dtype=bool)
 
     params = model.init(
         rng,
         dummy_candidate_features, dummy_candidate_mask, dummy_capture_legal_mask, dummy_pooled_summary,
-        dummy_selected_embedding, dummy_capture_legal,
+        dummy_selected_embedding, dummy_capture_legal, dummy_source_active_mask,
         method=model.init_all,
     )
     return model, params

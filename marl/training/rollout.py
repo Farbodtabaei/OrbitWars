@@ -171,7 +171,8 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     pooled_summary = build_pooled_summary(features_full, valid_mask)
 
     value_logits, target_score, embeddings, state_value = model.apply(
-        params, candidate_features, candidate_mask, capture_legal_mask, pooled_summary
+        params, candidate_features, candidate_mask, capture_legal_mask, pooled_summary,
+        is_active_agent,
     )
 
     # --- target selection: greedy argmax or stochastic sample ---

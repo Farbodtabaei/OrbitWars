@@ -63,8 +63,9 @@ def build_model_and_params(rng):
         jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool),
         jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool),
         jnp.zeros((2 * NUM_FEATURES,)),
-        jnp.zeros((MAX_PLANETS, hidden_dim)),
+        jnp.zeros((MAX_PLANETS, 2 * hidden_dim)),   # selected_embedding is now 2H wide
         jnp.zeros((MAX_PLANETS,), dtype=bool),
+        jnp.zeros((MAX_PLANETS,), dtype=bool),      # source_active_mask
         method=model.init_all,
     )
     return model, params

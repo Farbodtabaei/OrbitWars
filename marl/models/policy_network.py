@@ -23,6 +23,36 @@ from training.config import (
 
 TRUNK_HIDDEN = (128, 128, 128)
 CRITIC_HIDDEN = (128, 128, 128)
+ATTN_HEADS = 4
+
+
+class SourceSelfAttention(nn.Module):
+    """Multi-head self-attention across a player's SOURCE-planet tokens, so
+    each source planet's decision is conditioned on its sibling planets'
+    states (actor-side coordination).
+
+    active_mask: (MAX_PLANETS,) bool — this player's active source planets.
+    The (P, P) key mask is `active_mask[None, :] | eye`: the forced diagonal
+    guarantees every query row has at least one attendable key, so a fully
+    inactive row (e.g. a dead player slot 2/3, or a source with no valid
+    targets) can never produce an all-masked softmax -> NaN that would poison
+    the shared parameters' gradients. Inactive rows attend only to themselves
+    (finite, harmless) and are masked out of the loss downstream anyway.
+    """
+    num_heads: int = ATTN_HEADS
+    qkv_features: int = TRUNK_HIDDEN[-1]
+
+    @nn.compact
+    def __call__(self, tokens, active_mask):
+        # tokens: (P, H); active_mask: (P,) bool
+        p = tokens.shape[0]
+        eye = jnp.eye(p, dtype=bool)
+        pair_mask = active_mask[None, :] | eye        # (P, P): query i may attend key j
+        attn_mask = pair_mask[None, None]             # (1, 1, P, P): broadcast over batch/heads
+        attended = nn.MultiHeadDotProductAttention(
+            num_heads=self.num_heads, qkv_features=self.qkv_features,
+        )(tokens[None], mask=attn_mask)               # (1, P, H)
+        return attended[0]                             # (P, H)
 
 
 class CandidateTrunk(nn.Module):
@@ -75,12 +105,33 @@ class Critic(nn.Module):
 class ActorCritic(nn.Module):
     def setup(self):
         self.trunk = CandidateTrunk()
+        self.attn = SourceSelfAttention()
         self.value_head = ValueCategoryHead()
         self.ship_head = ShipActionHead()
         self.critic = Critic()
 
-    def __call__(self, candidate_features, candidate_mask, capture_legal_mask, pooled_summary_for_critic):
-        embeddings = self.trunk(candidate_features)
+    def __call__(self, candidate_features, candidate_mask, capture_legal_mask,
+                 pooled_summary_for_critic, source_active_mask):
+        raw_embeddings = self.trunk(candidate_features)  # (P, T, H)
+
+        # One token per source planet: masked mean-pool of its candidate
+        # embeddings over the T axis (a source with no valid candidates -> zero
+        # token; safe, it's inactive). Self-attention across these source
+        # tokens gives each planet sibling context.
+        cand_mask_f = candidate_mask[..., None].astype(jnp.float32)     # (P, T, 1)
+        cand_count = jnp.maximum(jnp.sum(cand_mask_f, axis=1), 1.0)      # (P, 1)
+        source_token = jnp.sum(raw_embeddings * cand_mask_f, axis=1) / cand_count  # (P, H)
+
+        context = self.attn(source_token, source_active_mask)           # (P, H)
+        # Broadcast-concat the attended context into every candidate embedding,
+        # so BOTH the target head (value_head) and the ship head (via the later
+        # take_along_axis gather of `embeddings`) see sibling context. The ship
+        # head therefore needs no signature change (just a 2H-wide input).
+        embeddings = jnp.concatenate(
+            [raw_embeddings, jnp.broadcast_to(context[:, None, :], raw_embeddings.shape)],
+            axis=-1,
+        )  # (P, T, 2H)
+
         value_logits = self.value_head(embeddings)
 
         category_values = jnp.array([0.0, 1.0, 2.0])
@@ -102,7 +153,8 @@ class ActorCritic(nn.Module):
         return jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
 
     def init_all(self, candidate_features, candidate_mask, capture_legal_mask,
-                 pooled_summary_for_critic, selected_embedding, capture_legal):
+                 pooled_summary_for_critic, selected_embedding, capture_legal,
+                 source_active_mask):
         """
         INIT-ONLY helper: exercises both __call__ and ship_action_logits in a
         single traced call, so model.init(..., method=model.init_all) creates
@@ -116,7 +168,8 @@ class ActorCritic(nn.Module):
         ship-action sampling happen at genuinely different points in time
         (autoregressive: ship action depends on which target got sampled).
         """
-        call_out = self.__call__(candidate_features, candidate_mask, capture_legal_mask, pooled_summary_for_critic)
+        call_out = self.__call__(candidate_features, candidate_mask, capture_legal_mask,
+                                  pooled_summary_for_critic, source_active_mask)
         ship_out = self.ship_action_logits(selected_embedding, capture_legal)
         return call_out, ship_out
 

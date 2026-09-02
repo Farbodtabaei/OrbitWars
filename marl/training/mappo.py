@@ -72,7 +72,8 @@ def apply_ship_action_mask(ship_logits, ship_action_mask):
 
 def recompute_log_probs_and_value(model, params, t: Transition):
     _, target_score, embeddings, new_value = model.apply(
-        params, t.candidate_features, t.candidate_mask, t.capture_legal_mask, t.pooled_summary
+        params, t.candidate_features, t.candidate_mask, t.capture_legal_mask, t.pooled_summary,
+        t.is_active_agent,
     )
 
     target_log_probs_all = jax.nn.log_softmax(target_score, axis=-1)
