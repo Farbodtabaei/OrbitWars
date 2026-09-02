@@ -16,7 +16,7 @@ from training.rollout import act_for_player
 from physics.forecast import run_discounted_forecast
 from training.train import load_checkpoint
 
-CHECKPOINT_PATH = r"F:\OrbitWars\checkpoints\checkpoint_000199.pkl"
+CHECKPOINT_PATH = r"F:\OrbitWars\checkpoints\checkpoint_000399.pkl"
 GREEDY = True  # True = argmax action selection (best behavior for evaluation),
                 # False = stochastic sampling (matches training-time behavior)
 
