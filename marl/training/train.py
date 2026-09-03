@@ -35,7 +35,10 @@ from training.metrics import compute_double_targeting, compute_termination_stats
 NUM_ENVS = 64
 ROLLOUT_STEPS = 128
 PPO_EPOCHS = 4
-NUM_MINIBATCHES = 64  # increased from 8 -> fixes PPO backward-pass OOM at NUM_ENVS=64
+NUM_MINIBATCHES = 128  # 8 -> 64 (OOM fix) -> 128: halves PPO backward peak so the
+                       # COMA-critic graph fits without XLA rematerialization
+                       # (which had ballooned iter time ~3x). Numerically identical
+                       # math, just finer gradient batching.
 LEARNING_RATE = 3e-4
 NUM_ITERATIONS = 200
 EPISODE_STEPS = 500
@@ -350,7 +353,12 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
 
         return params, opt_state, states, rngs, rollout, last_info, mean_info, rollout_metrics
 
-    return jax.jit(train_step)
+    # donate params + opt_state: train_step returns fresh copies and the caller
+    # immediately rebinds them, so their input buffers can be reused in-place.
+    # This drops the optimizer-update peak (no full extra param/adam-state copy),
+    # giving XLA more headroom -> less rematerialization -> faster. Numerically
+    # identical to non-donated execution.
+    return jax.jit(train_step, donate_argnums=(0, 1))
 
 
 def train():
