@@ -22,6 +22,18 @@ SUN_RADIUS = 10.0  # VERIFY: physics_masking.py used 10.0, but generate_planets_
                     # confirm this matches orbit_wars_jax.py's actual value exactly.
 
 MIN_SOURCE_SHIPS = 10.0
+
+# How over-covered a non-owned target must already be, by friendly fleets ALREADY
+# IN FLIGHT that land in the same arrival window, before the claim ledger treats it
+# as saturated and removes it from every source's candidate set.
+#
+# Strictly > 1 because an in-flight friendly is not a certainty (it can be
+# intercepted before arrival), so a false "covered" reading makes planets skip live
+# targets — the dangerous direction. Measured coverage ratios at redundant launches
+# are heavily over-covered (p50 1.80, p75 3.26, p90 5.56), so the conservative end
+# already suppresses ~83% of them: 1.2 admits 16.8%, 1.1 admits 7.5%, 1.5 admits
+# 36.0%. Start conservative and watch mean_reward.
+COVERED_MARGIN = 1.2
 PLANET_CLEARANCE = 2.0  # VERIFY: used in generate_planets_jax overlap checks, value
                          # inferred/placeholder — confirm against your real constant.
 
@@ -98,8 +110,6 @@ SHIP_ACTION_ALL = 1
 SHIP_ACTION_CAPTURE = 2
 SHIP_ACTION_WAIT = 3
 NUM_SHIP_ACTIONS = 4
-
-NUM_VALUE_CATEGORIES = 3  # target value head: 0=not good, 1=good, 2=excellent
 
 # ============================================================
 # Reward shaping (training/reward.py)

@@ -13,7 +13,10 @@ from training.config import (
     NUM_SCALAR_FEATURES, NUM_FEATURES, COMET_PROXIMITY_THRESH,
     FORECAST_GAMMA, FORECAST_STEPS,
 )
-from physics.physics_masking_jax import predict_all_fleet_arrivals
+from physics.physics_masking_jax import (
+    predict_all_fleet_arrival_timelines, arrival_cumulative, window_bounds,
+    arrivals_within,
+)
 
 # Theoretical max of forecast_instability = sum of per-step discounts (its
 # per-step increment owner_changed is 0/1), so dividing by this bounds the
@@ -122,7 +125,17 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     total_neutral_ships = jnp.sum(jnp.where(is_neutral, ships, 0.0))
     total_contestable_ships = total_enemy_ships + total_neutral_ships
 
-    friendly_incoming, enemy_incoming = predict_all_fleet_arrivals(state, self_player)
+    # Time-resolved arrival timelines. Source-side threat signals use a NEAR-TERM
+    # sum ("am I about to be hit"), while every target-side signal below is
+    # windowed around THAT (source, target) pair's own ETA, so the network can
+    # finally distinguish "an allied fleet lands just before mine" from "an
+    # allied fleet lands 80 steps after mine" — a distinction the old horizon-wide
+    # sums destroyed before the policy ever saw it.
+    friendly_timeline, enemy_timeline = predict_all_fleet_arrival_timelines(state, self_player)
+    friendly_near = arrivals_within(friendly_timeline)   # (MAX_PLANETS,)
+    enemy_near = arrivals_within(enemy_timeline)          # (MAX_PLANETS,)
+    friendly_cum = arrival_cumulative(friendly_timeline)  # (MAX_PLANETS, HORIZON+2)
+    enemy_cum = arrival_cumulative(enemy_timeline)
 
     src_x, src_y = x[:, None], y[:, None]
     tgt_x, tgt_y = x[None, :], y[None, :]
@@ -135,6 +148,14 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     matrix_speed = 1.0 + 5.0 * (jnp.log(clamped_ships) / jnp.log(1000.0)) ** 1.5
     matrix_travel_steps = matrix_dist / matrix_speed
     matrix_travel_time_norm = jnp.clip(matrix_travel_steps / 50.0, 0.0, 1.0)
+
+    # Per-pair windowed arrivals at the TARGET, centred on this pair's own ETA.
+    # Gathered from the prefix sums so this stays a (MAX_PLANETS, MAX_PLANETS)
+    # pair of gathers rather than a (source, target, step) tensor.
+    win_lo, win_hi = window_bounds(matrix_travel_steps)          # (P, P) each
+    tgt_axis = jnp.broadcast_to(jnp.arange(MAX_PLANETS)[None, :], (MAX_PLANETS, MAX_PLANETS))
+    friendly_at_eta = friendly_cum[tgt_axis, win_hi] - friendly_cum[tgt_axis, win_lo]
+    enemy_at_eta = enemy_cum[tgt_axis, win_hi] - enemy_cum[tgt_axis, win_lo]
 
     tgt_prod = production[None, :]
     tgt_ships_row = ships[None, :]
@@ -156,7 +177,7 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     # ratio of source/target production is in [0, MAX_PRODUCTION]; /MAX_PRODUCTION -> [0,1].
     matrix_production_ratio = (production[:, None] / jnp.maximum(tgt_prod, 1.0)) / MAX_PRODUCTION
 
-    net_enemy_threat_tgt = jnp.maximum(enemy_incoming[None, :] - friendly_incoming[None, :], 0.0)
+    net_enemy_threat_tgt = jnp.maximum(enemy_at_eta - friendly_at_eta, 0.0)
     target_defensibility = jnp.where(
         (tgt_ships_row + net_enemy_threat_tgt) > 0,
         tgt_ships_row / jnp.maximum(tgt_ships_row + net_enemy_threat_tgt, 1e-3), 0.5,
@@ -180,7 +201,7 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     ), 0.0, 1.0)
 
     source_ships_abs = jnp.minimum(src_ships / 500.0, 1.0)
-    net_enemy_threat_src = jnp.maximum(enemy_incoming[:, None] - friendly_incoming[:, None], 0.0)
+    net_enemy_threat_src = jnp.maximum(enemy_near[:, None] - friendly_near[:, None], 0.0)
     source_threat = jnp.minimum(net_enemy_threat_src / (src_ships + 1.0), 1.0)
     source_support = 0.7 * jnp.minimum(src_ships / 200.0, 1.0) + 0.3 * (production[:, None] / MAX_PRODUCTION)
 
@@ -194,14 +215,14 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
     local_total = jnp.sum(jnp.where(nearby, total_ships_bcast, 0.0), axis=1)
     source_local_balance = jnp.where(local_total > 0, (local_friendly - local_enemy) / jnp.maximum(local_total, 1.0), 0.0)
 
-    total_friendly_pressure = local_friendly[None, :] + friendly_incoming[None, :]
-    total_enemy_pressure = local_enemy[None, :] + enemy_incoming[None, :]
+    total_friendly_pressure = local_friendly[None, :] + friendly_at_eta
+    total_enemy_pressure = local_enemy[None, :] + enemy_at_eta
     total_pressure = total_friendly_pressure + total_enemy_pressure
     target_local_balance = jnp.where(
         total_pressure > 0, (total_friendly_pressure - total_enemy_pressure) / jnp.maximum(total_pressure, 1e-3), 0.0
     )
 
-    friendly_inc_norm = jnp.minimum(friendly_incoming[None, :] / 200.0, 1.0)
+    friendly_inc_norm = jnp.minimum(friendly_at_eta / 200.0, 1.0)
 
     target_holdability = jnp.where(
         is_my_planet_row,
@@ -216,7 +237,7 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
         (f_ships_to_send - simulated_target_garrison) / jnp.maximum(f_ships_to_send + simulated_target_garrison, 1.0),
     )
 
-    source_loss_risk_col = jnp.where((src_ships[:, 0] + friendly_incoming - enemy_incoming) <= 0, 1.0, -1.0)
+    source_loss_risk_col = jnp.where((src_ships[:, 0] + friendly_near - enemy_near) <= 0, 1.0, -1.0)
 
     comet_risk = _comet_risk_on_path(state, x, y)
     same_turn_intent = _proxy_same_turn_intent(target_capture_value[0], matrix_dist_norm, is_mine)

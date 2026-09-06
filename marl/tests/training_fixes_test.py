@@ -85,10 +85,17 @@ def make_real_batch(model, params, rng):
         candidate_features=td["candidate_features"],
         candidate_mask=td["candidate_mask"],
         capture_legal_mask=td["capture_legal_mask"],
+        # Effective candidate set realized by the rollout claim scan, and the
+        # realized ship-action legality mask. PPO must replay both verbatim or
+        # the ratio is off-policy from epoch 0. ship_action_mask replaces the
+        # old has_free_target scalar: legality now depends on the realized send
+        # SIZES, so the mask cannot be rebuilt from the other stored tensors.
+        target_mask=td["target_mask"],
         pooled_summary=td["pooled_summary"],
         sampled_cand_slot=td["sampled_cand_slot"],
         ship_action=td["ship_action"],
         is_active_agent=td["is_active_agent"],
+        ship_action_mask=td["ship_action_mask"],
         old_log_prob=td["old_log_prob"],
         old_value=td["old_value"],
         old_coma_adv=td["old_coma_adv"],
@@ -178,9 +185,13 @@ def test_ppo_update_no_nan(model, params):
     batch = make_real_batch(model, params, rng)
     optimizer = optax.adam(3e-4)
     opt_state = optimizer.init(params)
-    adv = jax.random.normal(jax.random.PRNGKey(4), (MAX_AGENTS, MAX_PLANETS))
+    # ppo_update_step now takes the TEAM GAE advantage (BATCH,) and the
+    # per-planet COMA advantage (BATCH, MAX_PLANETS) separately; it blends
+    # them internally (mappo.blend_advantages).
+    coma_adv = jax.random.normal(jax.random.PRNGKey(4), (MAX_AGENTS, MAX_PLANETS))
+    team_adv = jax.random.normal(jax.random.PRNGKey(5), (MAX_AGENTS,))
     ret = jnp.array([12.0, -8.0, 0.0, 0.0])
-    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, adv, ret)
+    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, team_adv, coma_adv, ret)
     all_finite = all(
         bool(jnp.all(jnp.isfinite(leaf)))
         for leaf in jax.tree_util.tree_leaves(new_params)

@@ -3,11 +3,14 @@ Flax actor-critic for the per-source-planet MARL policy.
 
 Architecture:
   - Shared trunk: encodes each (source, candidate-target) feature vector
-  - Value/category head: (MAX_VISIBLE_TARGETS, 3) logits -> [not-good, good, excellent]
-    per candidate; expected-value under this distribution becomes the
-    target-selection score (Option A design).
+  - Target head: one UNBOUNDED scalar logit per candidate, sampled from
+    directly (after the caller applies its mask). This replaced a 3-way
+    value-category head whose expected value under [0,1,2] served as the score;
+    see TargetLogitHead for why that construction capped the policy's
+    confidence at ~0.45 and had to go.
   - Ship-action head: conditioned on the SELECTED target's embedding, outputs
-    3-way logits (half/all/capture), masked for capture-legality.
+    4-way logits (half/all/capture/wait). Emits RAW logits — legality masking
+    lives entirely in training.mappo.compute_ship_action_mask.
   - Critic: centralized value function over a pooled summary of ALL of this
     player's active source rows (not vision-restricted) — standard choice
     for shared-reward MARL with parameter sharing; gives PPO a single
@@ -18,7 +21,7 @@ import jax.numpy as jnp
 import flax.linen as nn
 
 from training.config import (
-    MAX_VISIBLE_TARGETS, NUM_FEATURES, NUM_VALUE_CATEGORIES, NUM_SHIP_ACTIONS,
+    MAX_VISIBLE_TARGETS, NUM_FEATURES, NUM_SHIP_ACTIONS,
 )
 
 TRUNK_HIDDEN = (128, 128, 128)
@@ -70,19 +73,33 @@ class CandidateTrunk(nn.Module):
         return x  # (..., MAX_VISIBLE_TARGETS, hidden_dims[-1])
 
 
-class ValueCategoryHead(nn.Module):
-    """Per-candidate value-category logits: [not-good, good, excellent]."""
+class TargetLogitHead(nn.Module):
+    """Per-candidate UNBOUNDED target-selection logit.
+
+    Replaces a 3-way value-category head whose softmax was dotted with
+    [0, 1, 2] to produce the score. That construction bounded every logit in
+    [0, 2], which caps the top target's probability at e^2 / (e^2 + n - 1) --
+    only 0.45 across 10 candidates. The target policy could not become
+    confident no matter how good credit assignment got, so attention, COMA and
+    the claim ledger were all operating on a distribution pinned near uniform.
+
+    The category logits had no consumer anywhere: no auxiliary loss, no
+    distributional regression, nothing read them but the softmax below. So the
+    3-way structure carried no inductive bias worth preserving and a scalar
+    logit is strictly more expressive with fewer parameters.
+    """
 
     @nn.compact
     def __call__(self, trunk_out):
-        return nn.Dense(NUM_VALUE_CATEGORIES)(trunk_out)  # (..., MAX_VISIBLE_TARGETS, 3)
+        return nn.Dense(1)(trunk_out).squeeze(-1)  # (..., MAX_VISIBLE_TARGETS)
 
 
 class ShipActionHead(nn.Module):
     @nn.compact
     def __call__(self, selected_embedding, capture_legal: jnp.ndarray):
-        # Give the head EXPLICIT access to capture legality, rather than
-        # relying entirely on it inferring this from the embedding.
+        # capture_legal is a FEATURE ("could this source take the target on its
+        # own right now"), not a legality gate — a source that cannot solo the
+        # target is still allowed to attack it as part of a multi-planet assault.
         capture_legal_feature = capture_legal.astype(jnp.float32)[..., None]  # (..., 1)
         x = jnp.concatenate([selected_embedding, capture_legal_feature], axis=-1)
         x = nn.Dense(64)(x)
@@ -131,7 +148,7 @@ class ActorCritic(nn.Module):
     def setup(self):
         self.trunk = CandidateTrunk()
         self.attn = SourceSelfAttention()
-        self.value_head = ValueCategoryHead()
+        self.target_head = TargetLogitHead()
         self.ship_head = ShipActionHead()
         self.critic = Critic()
         self.action_encoder = nn.Dense(ACTION_ENC_DIM)
@@ -151,7 +168,7 @@ class ActorCritic(nn.Module):
 
         context = self.attn(source_token, source_active_mask)           # (P, H)
         # Broadcast-concat the attended context into every candidate embedding,
-        # so BOTH the target head (value_head) and the ship head (via the later
+        # so BOTH the target head and the ship head (via the later
         # take_along_axis gather of `embeddings`) see sibling context. The ship
         # head therefore needs no signature change (just a 2H-wide input).
         embeddings = jnp.concatenate(
@@ -159,25 +176,22 @@ class ActorCritic(nn.Module):
             axis=-1,
         )  # (P, T, 2H)
 
-        value_logits = self.value_head(embeddings)
-
-        category_values = jnp.array([0.0, 1.0, 2.0])
-        value_probs = jax.nn.softmax(value_logits, axis=-1)
-        target_score = jnp.sum(value_probs * category_values, axis=-1)
-        target_score = jnp.where(candidate_mask, target_score, jnp.finfo(target_score.dtype).min)
+        # RAW score — deliberately UNMASKED. Target masking is the caller's job,
+        # because the effective candidate set is not a pure function of the
+        # state: it also excludes targets that sibling planets have already
+        # committed enough ships to take this step (see rollout's sequential
+        # claim scan). Masking here would silently disagree with the mask PPO
+        # replays at update time.
+        target_score = self.target_head(embeddings)
 
         state_value = self.critic(pooled_summary_for_critic)
-        return value_logits, target_score, embeddings, state_value
+        return target_score, embeddings, state_value
 
     def ship_action_logits(self, selected_embedding, capture_legal: jnp.ndarray):
-        logits = self.ship_head(selected_embedding, capture_legal)  # now passes capture_legal through
-        legal_mask = jnp.stack([
-            jnp.ones_like(capture_legal),
-            jnp.ones_like(capture_legal),
-            capture_legal,
-            jnp.ones_like(capture_legal),
-        ], axis=-1)
-        return jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+        """Raw 4-way logits. ALL legality masking lives in
+        training.mappo.compute_ship_action_mask so that rollout and PPO replay
+        cannot drift apart."""
+        return self.ship_head(selected_embedding, capture_legal)
 
     def coma_q(self, enriched, pooled_summary, sampled_cand_slot, ship_action, source_active_mask):
         """Per-planet Q over candidate target slots for COMA credit. Called
@@ -202,7 +216,7 @@ class ActorCritic(nn.Module):
         """
         INIT-ONLY helper: exercises both __call__ and ship_action_logits in a
         single traced call, so model.init(..., method=model.init_all) creates
-        parameters for every submodule (trunk, value_head, ship_head, critic)
+        parameters for every submodule (trunk, target_head, ship_head, critic)
         at once. Without this, ship_head's params never get created, since
         plain model.init(...) only traces __call__, which never touches
         ship_head — that's what caused ScopeParamNotFoundError.
@@ -217,10 +231,20 @@ class ActorCritic(nn.Module):
         ship_out = self.ship_action_logits(selected_embedding, capture_legal)
         # Trace coma_q so action_encoder + coma_critic params are created too
         # (else model.apply(method=coma_q) raises ScopeParamNotFoundError).
-        enriched = call_out[2]
+        enriched = call_out[1]
         q_out = self.coma_q(enriched, pooled_summary_for_critic,
                             sampled_cand_slot, ship_action, source_active_mask)
         return call_out, ship_out, q_out
+
+
+def mask_target_score(target_score: jnp.ndarray, target_mask: jnp.ndarray) -> jnp.ndarray:
+    """Restrict a raw target score to an allowed candidate set.
+
+    Uses finfo.min rather than -inf so that a row whose mask is entirely False
+    still yields a finite log_softmax (uniform over the row) instead of NaN.
+    Such rows belong to planets that are inactive anyway and are masked out of
+    every loss term, but a NaN there would poison the shared parameters."""
+    return jnp.where(target_mask, target_score, jnp.finfo(target_score.dtype).min)
 
 
 def build_pooled_summary(features_full: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
