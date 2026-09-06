@@ -63,8 +63,11 @@ def build_model_and_params(rng):
         jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool),
         jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool),
         jnp.zeros((2 * NUM_FEATURES,)),
-        jnp.zeros((MAX_PLANETS, hidden_dim)),
+        jnp.zeros((MAX_PLANETS, 2 * hidden_dim)),   # selected_embedding is now 2H wide
         jnp.zeros((MAX_PLANETS,), dtype=bool),
+        jnp.zeros((MAX_PLANETS,), dtype=bool),      # source_active_mask
+        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),  # sampled_cand_slot
+        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),  # ship_action
         method=model.init_all,
     )
     return model, params
@@ -82,12 +85,20 @@ def make_real_batch(model, params, rng):
         candidate_features=td["candidate_features"],
         candidate_mask=td["candidate_mask"],
         capture_legal_mask=td["capture_legal_mask"],
+        # Effective candidate set realized by the rollout claim scan, and the
+        # realized ship-action legality mask. PPO must replay both verbatim or
+        # the ratio is off-policy from epoch 0. ship_action_mask replaces the
+        # old has_free_target scalar: legality now depends on the realized send
+        # SIZES, so the mask cannot be rebuilt from the other stored tensors.
+        target_mask=td["target_mask"],
         pooled_summary=td["pooled_summary"],
         sampled_cand_slot=td["sampled_cand_slot"],
         ship_action=td["ship_action"],
         is_active_agent=td["is_active_agent"],
+        ship_action_mask=td["ship_action_mask"],
         old_log_prob=td["old_log_prob"],
         old_value=td["old_value"],
+        old_coma_adv=td["old_coma_adv"],
         sampled_tgt_is_mine=td["sampled_tgt_is_mine"],
         reward=jnp.zeros(MAX_AGENTS),
         done=jnp.zeros(MAX_AGENTS, dtype=bool),
@@ -128,7 +139,7 @@ def test_value_loss_raw_scale(model, params):
     print("\n=== Finding 1: value_loss is raw-scale (large returns -> large loss) ===")
     rng = jax.random.PRNGKey(1)
     batch = make_real_batch(model, params, rng)
-    adv = jnp.zeros(MAX_AGENTS)  # zero out policy loss -> isolate value loss
+    adv = jnp.zeros((MAX_AGENTS, MAX_PLANETS))  # zero policy loss -> isolate value/q loss
 
     # Two active real players; give them small vs large raw returns.
     small_ret = jnp.array([5.0, 5.0, 0.0, 0.0])
@@ -159,12 +170,13 @@ def test_dead_slots_masked(model, params):
 
     # A batch of ONLY dead samples must yield ~zero loss (all terms masked).
     dead_batch = jax.tree_util.tree_map(lambda x: x[NUM_AGENTS_PER_GAME:], batch)
-    adv = jnp.zeros(MAX_AGENTS - NUM_AGENTS_PER_GAME)
-    ret = jnp.array([50.0, 50.0])  # large returns; must NOT create value loss
+    adv = jnp.zeros((MAX_AGENTS - NUM_AGENTS_PER_GAME, MAX_PLANETS))
+    ret = jnp.array([50.0, 50.0])  # large returns; must NOT create value/q loss
     loss, info = ppo_loss(model, params, dead_batch, adv, ret)
-    check("all-dead batch has ~zero total loss (value loss masked out)",
-          abs(float(loss)) < 1e-6 and abs(float(info["value_loss"])) < 1e-6,
-          f"total={float(loss)}, value_loss={float(info['value_loss'])}")
+    check("all-dead batch has ~zero total loss (value + q loss masked out)",
+          abs(float(loss)) < 1e-6 and abs(float(info["value_loss"])) < 1e-6
+          and abs(float(info["q_loss"])) < 1e-6,
+          f"total={float(loss)}, value_loss={float(info['value_loss'])}, q_loss={float(info['q_loss'])}")
 
 
 def test_ppo_update_no_nan(model, params):
@@ -173,9 +185,13 @@ def test_ppo_update_no_nan(model, params):
     batch = make_real_batch(model, params, rng)
     optimizer = optax.adam(3e-4)
     opt_state = optimizer.init(params)
-    adv = jnp.array([1.0, -1.0, 0.0, 0.0])
+    # ppo_update_step now takes the TEAM GAE advantage (BATCH,) and the
+    # per-planet COMA advantage (BATCH, MAX_PLANETS) separately; it blends
+    # them internally (mappo.blend_advantages).
+    coma_adv = jax.random.normal(jax.random.PRNGKey(4), (MAX_AGENTS, MAX_PLANETS))
+    team_adv = jax.random.normal(jax.random.PRNGKey(5), (MAX_AGENTS,))
     ret = jnp.array([12.0, -8.0, 0.0, 0.0])
-    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, adv, ret)
+    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, team_adv, coma_adv, ret)
     all_finite = all(
         bool(jnp.all(jnp.isfinite(leaf)))
         for leaf in jax.tree_util.tree_leaves(new_params)

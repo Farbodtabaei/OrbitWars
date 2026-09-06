@@ -19,6 +19,35 @@ SUN_RADIUS = 10.0
 ROTATION_RADIUS_LIMIT = 50.0
 MAX_FLEET_SPEED = 6.0
 
+# How far either side of a fleet's own ETA another arrival still counts as
+# "stacking with us". Combat is resolved per-step, so an allied fleet landing
+# 60 steps later does NOT help us take the planet now — collapsing the whole
+# HORIZON_STEPS window into one sum (the old behaviour) is what made send-size
+# estimates simultaneously undersized (friendly subtracted from far in the
+# future) and oversized (all future enemy traffic treated as present defenders).
+ARRIVAL_WINDOW_HALF = 8
+
+# Sibling-commitment ledger resolution. The rollout's claim scan books each
+# planned launch so later planets can see what earlier ones already committed;
+# bucketing that ledger by arrival time is what keeps "we are massing on this
+# target" distinct from "we are dribbling at it for 60 steps".
+#
+# Width is ARRIVAL_WINDOW_HALF, not 2x it. Two claims in the same bucket are then
+# at most WIDTH-1 = 7 steps apart, which is inside the +-8 window
+# compute_required_to_take integrates arrivals over — so same-bucket really does
+# imply "the requirement counted these together". Doubling the width to 16 would
+# make same-bucket pairs up to 15 steps apart, outside that window, and measured
+# ETAs on this board run 0.6-40 (median 16): at width 16 that puts 89% of all
+# launches into buckets 0-1, i.e. barely distinguishable from the time-blind
+# ledger this replaces. Precision matters more than recall here, because a false
+# "already covered" reading makes planets skip live targets and sit still.
+CLAIM_BUCKET_WIDTH = ARRIVAL_WINDOW_HALF
+NUM_CLAIM_BUCKETS = HORIZON_STEPS // CLAIM_BUCKET_WIDTH + 1   # 13
+
+# Horizon for source-side "am I about to be attacked" signals. A threat 90
+# steps out is not a reason to keep ships home now.
+NEAR_TERM_WINDOW = 20
+
 
 def _is_trajectory_blocked_by_planets(start_x, start_y, cos_ta, sin_ta, fleet_speed,
                                        total_time, obstacle_data, src_id, tgt_id):
@@ -228,13 +257,71 @@ def predict_fleet_arrivals_for_target(state, tgt_data, self_player, global_obsta
     return _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded_fleets, global_obstacle_data)
 
 
-def predict_all_fleet_arrivals(state, self_player) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Vmapped over all MAX_PLANETS targets at once.
-    Returns friendly_incoming, enemy_incoming — each (MAX_PLANETS,), total ships
-    in flight toward each planet, summed across all future horizon steps."""
-    global_obstacles = _prepare_obstacles_from_state(state)
-    friendly_timeline, enemy_timeline = jax.vmap(
-        lambda tgt: predict_fleet_arrivals_for_target(state, tgt, self_player, global_obstacles)
-    )(state.planets)  # each (MAX_PLANETS, HORIZON_STEPS+1)
+def predict_all_fleet_arrival_timelines(state, self_player) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Vmapped over all MAX_PLANETS targets at once, WITHOUT collapsing time.
 
+    Returns friendly_timeline, enemy_timeline — each (MAX_PLANETS, HORIZON_STEPS+1):
+    ships arriving at planet p exactly `k` steps from now. This is the primitive
+    every caller should use; the time axis is what lets a caller ask "who lands
+    around the same moment I do" instead of "who lands at all, ever".
+    """
+    global_obstacles = _prepare_obstacles_from_state(state)
+    return jax.vmap(
+        lambda tgt: predict_fleet_arrivals_for_target(state, tgt, self_player, global_obstacles)
+    )(state.planets)
+
+
+def arrival_cumulative(timeline: jnp.ndarray) -> jnp.ndarray:
+    """Exclusive prefix sums along the step axis, with a leading zero:
+    (..., HORIZON_STEPS+2), where cum[..., k] = ships arriving strictly before
+    step k. Any window sum is then a two-element gather (cum[hi] - cum[lo]),
+    which avoids ever materializing a (source, target, step) tensor."""
+    lead = jnp.zeros(timeline.shape[:-1] + (1,), dtype=timeline.dtype)
+    return jnp.concatenate([lead, jnp.cumsum(timeline, axis=-1)], axis=-1)
+
+
+def window_bounds(eta: jnp.ndarray, half_width: float = ARRIVAL_WINDOW_HALF):
+    """Integer [lo, hi) index pair into an arrival_cumulative array covering
+    arrival steps within +-half_width of `eta`. Shapes follow `eta`."""
+    lo = jnp.clip(jnp.floor(eta - half_width), 0.0, HORIZON_STEPS + 1).astype(jnp.int32)
+    hi = jnp.clip(jnp.floor(eta + half_width) + 1.0, 0.0, HORIZON_STEPS + 1).astype(jnp.int32)
+    return lo, hi
+
+
+def claim_bucket(eta: jnp.ndarray) -> jnp.ndarray:
+    """Arrival-time bucket index for the sibling-commitment ledger. Shape follows
+    `eta`; values in [0, NUM_CLAIM_BUCKETS-1].
+
+    Fixed-width bucketing rather than a true +-ARRIVAL_WINDOW_HALF neighbourhood
+    per claim, because the exact form would need every claim's ETA kept in the
+    scan carry and compared pairwise. The cost is a hard boundary: fleets due at
+    steps 7 and 9 land in different buckets and will not see each other, so some
+    genuine co-arrivals go uncounted and a little overkill leaks through. That is
+    the safe direction of error — the opposite one (a target wrongly reading as
+    covered) makes planets skip live targets, which is the failure this mechanism
+    is supposed to prevent, inverted.
+
+    ETAs past the horizon clip into the last bucket. Measured ETAs on a 100x100
+    board top out near 40, so the clip is a guard rather than a live path; it
+    matters only for a 1-ship fleet crossing the diagonal at speed 1."""
+    return jnp.clip(
+        jnp.floor(eta / CLAIM_BUCKET_WIDTH), 0.0, float(NUM_CLAIM_BUCKETS - 1)
+    ).astype(jnp.int32)
+
+
+def arrivals_within(timeline: jnp.ndarray, horizon: float = NEAR_TERM_WINDOW) -> jnp.ndarray:
+    """Ships arriving at each planet within the next `horizon` steps.
+    timeline: (..., HORIZON_STEPS+1) -> (...,). Use for source-side "am I about
+    to be hit" signals, where the relevant question is near-term, not eventual."""
+    steps = jnp.arange(HORIZON_STEPS + 1, dtype=timeline.dtype)
+    return jnp.sum(jnp.where(steps <= horizon, timeline, 0.0), axis=-1)
+
+
+def predict_all_fleet_arrivals(state, self_player) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """DEPRECATED time-blind form: total ships in flight toward each planet
+    summed over the WHOLE horizon. Kept only so external scripts/tests keep
+    working — production code should use predict_all_fleet_arrival_timelines
+    plus a window, since collapsing 100 steps into one number treats a fleet
+    landing 90 steps from now as if it were landing alongside yours."""
+    friendly_timeline, enemy_timeline = predict_all_fleet_arrival_timelines(state, self_player)
     return jnp.sum(friendly_timeline, axis=1), jnp.sum(enemy_timeline, axis=1)
