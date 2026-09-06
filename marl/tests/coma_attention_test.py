@@ -29,7 +29,7 @@ from training.mappo import (
     normalize_advantages_masked,
 )
 from physics.forecast import run_discounted_forecast
-from models.policy_network import ActorCritic, TRUNK_HIDDEN
+from models.policy_network import ActorCritic, TRUNK_HIDDEN, mask_target_score
 from engine.orbit_wars_jax import init_game_state_jax
 from training.config import (
     MAX_AGENTS, MAX_PLANETS, MAX_VISIBLE_TARGETS, NUM_FEATURES, MAX_STEPS,
@@ -90,10 +90,17 @@ def make_real_batch(model, params, rng):
         candidate_features=td["candidate_features"],
         candidate_mask=td["candidate_mask"],
         capture_legal_mask=td["capture_legal_mask"],
+        # Effective candidate set realized by the rollout claim scan, and the
+        # realized ship-action legality mask. PPO must replay both verbatim or
+        # the ratio is off-policy from epoch 0. ship_action_mask replaces the
+        # old has_free_target scalar: legality now depends on the realized send
+        # SIZES, so the mask cannot be rebuilt from the other stored tensors.
+        target_mask=td["target_mask"],
         pooled_summary=td["pooled_summary"],
         sampled_cand_slot=td["sampled_cand_slot"],
         ship_action=td["ship_action"],
         is_active_agent=td["is_active_agent"],
+        ship_action_mask=td["ship_action_mask"],
         old_log_prob=td["old_log_prob"],
         old_value=td["old_value"],
         old_coma_adv=td["old_coma_adv"],
@@ -119,7 +126,7 @@ def test_phase1_shapes(model, params):
     pooled = build_pooled_summary(features_full, valid_mask)
     src_active = jnp.zeros((MAX_PLANETS,), dtype=bool).at[0].set(True)
 
-    value_logits, target_score, embeddings, state_value = model.apply(
+    target_score, embeddings, state_value = model.apply(
         params, cand_feats, cand_mask, cap_legal, pooled, src_active
     )
     check("embeddings enriched to (P, T, 2H)",
@@ -172,7 +179,7 @@ def test_coma_counterfactual_math(model, params):
         jax.random.PRNGKey(5), fi, fl,
     )
     # Independently reproduce Q + target_score from the stored decisions.
-    _, target_score, embeddings, _ = model.apply(
+    target_score, embeddings, _ = model.apply(
         params, td["candidate_features"], td["candidate_mask"],
         td["capture_legal_mask"], td["pooled_summary"], td["is_active_agent"],
     )
@@ -180,7 +187,12 @@ def test_coma_counterfactual_math(model, params):
         params, embeddings, td["pooled_summary"], td["sampled_cand_slot"],
         td["ship_action"], td["is_active_agent"], method=model.coma_q,
     )
-    tgt_probs = jax.nn.softmax(target_score, axis=-1)
+    # The baseline must marginalize over the SAME distribution that produced the
+    # action, i.e. the ledger-masked one. __call__ now returns a RAW (unmasked)
+    # target_score, so the mask has to be reapplied here exactly as the rollout
+    # does -- softmaxing the raw score gives a different, wrong baseline.
+    tgt_probs = jax.nn.softmax(
+        mask_target_score(target_score, td["target_mask"]), axis=-1)
     baseline = jnp.sum(tgt_probs * coma_q, axis=-1)
     q_chosen = jnp.take_along_axis(coma_q, td["sampled_cand_slot"][:, None], axis=1).squeeze(-1)
     expected_adv = jnp.where(td["is_active_agent"], q_chosen - baseline, 0.0)
@@ -209,7 +221,7 @@ def test_recompute_q_matches_rollout(model, params):
     # per-planet (Q_chosen - baseline) matches the stored old_coma_adv on active
     # agents -> others_context reconstructs identically to act-time.
     def baseline_for(t):
-        _, target_score, embeddings, _ = model.apply(
+        target_score, embeddings, _ = model.apply(
             params, t.candidate_features, t.candidate_mask, t.capture_legal_mask,
             t.pooled_summary, t.is_active_agent,
         )
@@ -217,7 +229,9 @@ def test_recompute_q_matches_rollout(model, params):
             params, embeddings, t.pooled_summary, t.sampled_cand_slot,
             t.ship_action, t.is_active_agent, method=model.coma_q,
         )
-        return jnp.sum(jax.nn.softmax(target_score, axis=-1) * coma_q, axis=-1)
+        return jnp.sum(
+            jax.nn.softmax(mask_target_score(target_score, t.target_mask), axis=-1)
+            * coma_q, axis=-1)
 
     baseline = jax.vmap(baseline_for)(batch)
     recomputed_adv = jnp.where(batch.is_active_agent, q_chosen - baseline, 0.0)
@@ -260,9 +274,13 @@ def test_ppo_update_finite(model, params):
     batch = make_real_batch(model, params, jax.random.PRNGKey(3))
     optimizer = optax.adam(3e-4)
     opt_state = optimizer.init(params)
-    adv = jax.random.normal(jax.random.PRNGKey(9), (MAX_AGENTS, MAX_PLANETS))
+    # ppo_update_step now takes the TEAM GAE advantage (BATCH,) and the
+    # per-planet COMA advantage (BATCH, MAX_PLANETS) separately; it blends
+    # them internally (mappo.blend_advantages).
+    coma_adv = jax.random.normal(jax.random.PRNGKey(9), (MAX_AGENTS, MAX_PLANETS))
+    team_adv = jax.random.normal(jax.random.PRNGKey(10), (MAX_AGENTS,))
     ret = jnp.array([12.0, -8.0, 0.0, 0.0])
-    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, adv, ret)
+    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, team_adv, coma_adv, ret)
     check("updated params all finite",
           all(bool(jnp.all(jnp.isfinite(l))) for l in jax.tree_util.tree_leaves(new_params)))
     check("logged losses finite (incl. q_loss)",
