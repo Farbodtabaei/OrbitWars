@@ -268,6 +268,14 @@ def step_one_env(model, params, state, rng):
         "foreign_suff_meas_req_sum": jnp.sum(
             transition_data["foreign_suff_meas_req_sum"]
         ),
+        "foreign_dec_gap_ge_src": jnp.sum(transition_data["foreign_dec_gap_ge_src"]),
+        "foreign_gap_ge_src": jnp.sum(transition_data["foreign_gap_ge_src"]),
+        "foreign_capture_legal_pop": jnp.sum(
+            transition_data["foreign_capture_legal_pop"]
+        ),
+        "capture_foreign_capture_legal": jnp.sum(
+            transition_data["capture_foreign_capture_legal"]
+        ),
         "terminated": terminated_f,
         "elim_terminated": elim_f,
         "elim_frac_left": elim_frac_left,
@@ -588,6 +596,33 @@ def train():
             jnp.sum(rollout_metrics["capture_foreign_gap_ge_floor"])
             / jnp.maximum(foreign_gap_ge_floor, 1.0)
         )
+        # BOTH SHARES ABOVE ARE NOW INVALID ACROSS THE gap >= src DE-ALIASING. CAPTURE
+        # is legal on a foreign target only when the gap clears the floor AND falls
+        # short of the garrison, so both denominators contain launches where CAPTURE
+        # could not have been chosen, and both shares fall MECHANICALLY. The recorded
+        # 0.372 / 0.469 readings do not compare to anything measured after that change;
+        # capture_share_foreign_capture_legal is the population that does, being
+        # exactly where the action is available.
+        foreign_capture_legal_pop = jnp.sum(rollout_metrics["foreign_capture_legal_pop"])
+        capture_share_foreign_capture_legal = float(
+            jnp.sum(rollout_metrics["capture_foreign_capture_legal"])
+            / jnp.maximum(foreign_capture_legal_pop, 1.0)
+        )
+        # The band the de-aliasing touches, MEASURED. Sufficiency is only an upper
+        # bound on it: gap is net of friendly inbound and sibling commitments, so
+        # gap >= src implies insufficiency but not conversely, with slack exactly
+        # friendly_win + already -- the two quantities the bucketed ledger and the
+        # covered gate made bite harder. Decision level is the one that predicts
+        # mean_legal_ship_actions_foreign, since that is the population it averages
+        # over.
+        gap_ge_src_share_foreign_dec = float(
+            jnp.sum(rollout_metrics["foreign_dec_gap_ge_src"])
+            / jnp.maximum(jnp.sum(rollout_metrics["foreign_probe_count"]), 1.0)
+        )
+        gap_ge_src_share_foreign = float(
+            jnp.sum(rollout_metrics["foreign_gap_ge_src"])
+            / jnp.maximum(foreign_launches, 1.0)
+        )
         ships_over_required_foreign = float(
             jnp.sum(rollout_metrics["foreign_ships_sum"])
             / jnp.maximum(jnp.sum(rollout_metrics["foreign_required_gross_sum"]), 1.0)
@@ -667,6 +702,9 @@ def train():
             "ship_action_alias_frac_foreign": ship_action_alias_frac_foreign,
             "capture_share_foreign": capture_share_foreign,
             "capture_share_foreign_gap_ge_floor": capture_share_foreign_gap_ge_floor,
+            "capture_share_foreign_capture_legal": capture_share_foreign_capture_legal,
+            "gap_ge_src_share_foreign_dec": gap_ge_src_share_foreign_dec,
+            "gap_ge_src_share_foreign": gap_ge_src_share_foreign,
             "ships_over_required_foreign": ships_over_required_foreign,
             "sufficient_share_foreign": sufficient_share_foreign,
             "overshoot_foreign": overshoot_foreign,
@@ -684,6 +722,7 @@ def train():
             "n_foreign_probe": float(foreign_probe_count),
             "n_foreign_launches": float(foreign_launches),
             "n_foreign_suff_measurable": float(jnp.sum(rollout_metrics["foreign_suff_meas"])),
+            "n_foreign_capture_legal": float(foreign_capture_legal_pop),
         }, step=iteration)
 
         print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "

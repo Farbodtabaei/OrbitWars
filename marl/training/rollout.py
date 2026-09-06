@@ -376,12 +376,20 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         # the repair: mean_distinct_sizes 1.606 of 2.243 legal, 76.5% of foreign
         # decisions containing a duplicate.
         #
-        # With the floor as legality this should collapse toward 1.0 duplicates, but
-        # NOT to exactly zero, and the residual is a different kind: ALL and CAPTURE
-        # genuinely coincide when gap >= src ("the gap exceeds everything I have"),
-        # and HALF meets CAPTURE when gap == floor(src/2). Those are coincidences of
-        # the requirement, not sizes manufactured by a round-up. Watch the level —
-        # if it stays high, de-aliasing the surviving pairs is the follow-up.
+        # The floor as legality took this from 0.765 to 0.562 on foreign decisions. The
+        # residual was a different kind of duplicate — coincidences of the REQUIREMENT
+        # rather than sizes manufactured by a round-up: ALL == CAPTURE when gap >= src
+        # ("the gap exceeds everything I have"), and HALF == CAPTURE when
+        # gap == floor(src/2). Both are now gone too, because CAPTURE is illegal
+        # whenever its size duplicates a legal action's, so this should reach single
+        # digits. HALF == ALL is impossible (floor(src/2) == src only at src == 0), so
+        # there is no further pair left to remove — a residual above a few percent
+        # means the size definition grew a case this reasoning does not cover.
+        #
+        # PAIR IT WITH mean_distinct_sizes, which must NOT move: every action the
+        # distinctness rule removes is by construction a duplicate of a legal one, and
+        # CAPTURE is last in the stack so it is never the FIRST occurrence of a size.
+        # A drop there means the rule caught a real option.
         #
         # Counted over LEGALITY, not realized launches, so it is available whenever
         # such a decision exists rather than only when sampling cooperates.
@@ -464,6 +472,29 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         req_ge_floor_f = (req_gross_here >= MIN_SOURCE_SHIPS).astype(jnp.float32)
         suff_meas_f = suff_f * req_ge_floor_f
 
+        # `gap >= src` is the band where CAPTURE degenerated to ALL, now illegal.
+        # MEASURED, not inferred: sufficiency is only an UPPER BOUND on it. gap is net
+        # of both friendly inbound and sibling commitments (gap = max(required -
+        # already, 0), required = max(required_gross - friendly_win, 1)), so gap >= src
+        # implies required_gross >= src + friendly_win + already, hence insufficiency —
+        # the containment runs ONE WAY, with slack exactly friendly_win + already. Both
+        # of those are quantities the bucketed ledger and the covered gate made bite
+        # harder, so those mechanisms SHRINK the population this rule touches. Reported
+        # at decision level (denominator foreign_probe_count, which is what
+        # mean_legal_ship_actions_foreign is over) and at launch level (beside
+        # foreign_gap_ge_floor).
+        gap_ge_src_f = (gap >= src).astype(jnp.float32)
+
+        # DENOMINATOR CONSEQUENCE of the rule: CAPTURE is now legal on a foreign target
+        # only when the gap clears the floor AND falls short of the garrison, so
+        # capture_share_foreign and capture_share_foreign_gap_ge_floor are measured over
+        # populations where CAPTURE is partly illegal by construction and WILL fall
+        # mechanically. The 0.372 / 0.469 readings are NOT comparable across this
+        # change; this conditioned share is. (The gap == floor(src/2) coincidence is
+        # left in the population: it is a measure-zero-ish integer accident, and
+        # excluding it would need the size vector, not just the gap.)
+        capture_legal_pop_f = foreign_launch_f * gap_ge_floor_f * (1.0 - gap_ge_src_f)
+
         probe_vec = jnp.stack([
             probe_f,                                    # 0 size_probe_count
             n_distinct * probe_f,                       # 1 distinct_sizes_sum
@@ -486,6 +517,10 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
             suff_meas_f,                                # 18 foreign_suff_meas
             suff_meas_f * ships,                        # 19 foreign_suff_meas_ships_sum
             suff_meas_f * req_gross_here,               # 20 foreign_suff_meas_req_sum
+            foreign_probe_f * gap_ge_src_f,             # 21 foreign_dec_gap_ge_src
+            foreign_launch_f * gap_ge_src_f,            # 22 foreign_gap_ge_src
+            capture_legal_pop_f,                        # 23 foreign_capture_legal_pop
+            capture_legal_pop_f * is_capture_f,         # 24 capture_foreign_capture_legal
         ])
 
         return (committed, key), (slot, ship_action, target_lp, ship_lp, eff_mask,
@@ -506,7 +541,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
 
     # Sums are permutation-invariant, so the diagnostic vector needs no unsort. This
     # is why it is reduced HERE rather than carried per-planet through the
-    # Transition: 21 floats per player-step instead of 21 x MAX_PLANETS, which
+    # Transition: 25 floats per player-step instead of 25 x MAX_PLANETS, which
     # matters given how tight the rollout memory budget is. Order must match the
     # jnp.stack in claim_step.
     (size_probe_count, distinct_sizes_sum, legal_actions_sum, aliased_count,
@@ -515,8 +550,9 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
      foreign_ships_sum, foreign_required_gross_sum, foreign_sufficient,
      foreign_suff_ships_sum, foreign_suff_req_sum,
      foreign_legal_sum, foreign_distinct_sum, foreign_req_ge_floor,
-     foreign_suff_meas, foreign_suff_meas_ships_sum,
-     foreign_suff_meas_req_sum) = jnp.sum(probe_vec_o, axis=0)
+     foreign_suff_meas, foreign_suff_meas_ships_sum, foreign_suff_meas_req_sum,
+     foreign_dec_gap_ge_src, foreign_gap_ge_src, foreign_capture_legal_pop,
+     capture_foreign_capture_legal) = jnp.sum(probe_vec_o, axis=0)
 
     def unsort(vals, dtype):
         """Scan emits results in `order`; put each planet's result back at its
@@ -682,6 +718,12 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         foreign_suff_meas=foreign_suff_meas,
         foreign_suff_meas_ships_sum=foreign_suff_meas_ships_sum,
         foreign_suff_meas_req_sum=foreign_suff_meas_req_sum,
+        # The band where CAPTURE degenerated to ALL and is now illegal, plus the only
+        # population over which the CAPTURE share stays comparable across that change.
+        foreign_dec_gap_ge_src=foreign_dec_gap_ge_src,
+        foreign_gap_ge_src=foreign_gap_ge_src,
+        foreign_capture_legal_pop=foreign_capture_legal_pop,
+        capture_foreign_capture_legal=capture_foreign_capture_legal,
     )
 
     return action_block, transition_data

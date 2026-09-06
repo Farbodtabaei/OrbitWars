@@ -120,6 +120,26 @@ def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes):
     stopped by the size condition above, which subsumes it and is more precise (it
     also blocks a 7-ship HALF from a 15-ship source, which the gate allowed).
 
+    CAPTURE IS ALSO ILLEGAL WHEN ITS SIZE DUPLICATES AN ALREADY-LEGAL ACTION'S.
+    Stated as size-distinctness rather than as `gap >= src` on purpose, for the same
+    reason the floor became a size condition: one definition, expressed in the units
+    legality actually depends on, and it stays correct if `compute_send_sizes` ever
+    changes. The two formulations coincide for the dominant case —
+    min(gap, src) < src iff gap < src, exactly — but the distinctness form also kills
+    the other coincidence, `gap == floor(src/2)`, with the same rule and at no extra
+    cost. With three sized actions those are the only possible collisions: HALF and
+    ALL can never coincide, since floor(src/2) == src only at src == 0, which is not
+    usable.
+
+    Nothing expressible is lost. Where CAPTURE duplicates ALL the gap exceeds the
+    whole garrison, so ALL already IS the maximal contribution; where it duplicates
+    HALF, HALF sends the same ships. CAPTURE is the side dropped rather than the
+    garrison fraction because that keeps HALF/ALL semantics stable, and nothing
+    downstream reads `ship_action` except the size lookup, so the labels are free.
+    What IS removed is gradient mass spread over indistinguishable choices: the
+    entropy bonus was pushing toward uniform over duplicates and COMA was splitting
+    credit across actions with identical consequences.
+
     WAIT is unconditionally legal, so no row is ever fully masked.
     """
     ones = jnp.ones_like(sampled_tgt_is_mine, dtype=jnp.bool_)
@@ -129,7 +149,19 @@ def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes):
     usable = size_ok & (send_sizes > 0.0)
     half_ok = has_free_target & usable[..., 0]
     all_ok = has_free_target & usable[..., 1]
-    capture_ok = (~sampled_tgt_is_mine) & has_free_target & usable[..., 2]
+    # Compared only against actions that are THEMSELVES legal — a size shared with an
+    # illegal action is not a duplicate, because that action cannot be chosen. CAPTURE
+    # is last in the stack, so dropping it never removes the FIRST occurrence of a
+    # size: the distinct-size count is invariant under this rule by construction, and
+    # a drop in mean_distinct_sizes would mean a real option was caught.
+    capture_size = send_sizes[..., 2]
+    capture_distinct = (
+        (~half_ok | (capture_size != send_sizes[..., 0]))
+        & (~all_ok | (capture_size != send_sizes[..., 1]))
+    )
+    capture_ok = (
+        (~sampled_tgt_is_mine) & has_free_target & usable[..., 2] & capture_distinct
+    )
     wait_ok = ones
     return jnp.stack([half_ok, all_ok, capture_ok, wait_ok], axis=-1)
 
