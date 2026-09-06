@@ -451,7 +451,26 @@ def test_fleet_size_floor(model, params, state, data):
               thin == 0, f"violations={thin} of {n_half_f} foreign HALF launches")
     else:
         info("foreign HALF launches in the pool",
-             "0 -- the src >= 2*FLOOR implication is not exercised here")
+             "0 -- not exercised here; the implication is proved for ALL "
+             "(src, gap) by the exhaustive grid in section L")
+
+    # The de-aliasing rule, on realized data. CAPTURE is legal only where its size
+    # differs from every other legal action's, so a foreign CAPTURE launch can
+    # never have sent src (ALL's size) or floor(src/2) (HALF's). No knowledge of
+    # the gap is needed, which is what makes this checkable at all.
+    is_cap_f = p_l & p_foreign & (p_act == SHIP_ACTION_CAPTURE)
+    n_cap_f = int(jnp.sum(is_cap_f))
+    if n_cap_f:
+        collide = int(jnp.sum(is_cap_f & (
+            (jnp.abs(p_ships - p_src) < 1e-6)
+            | (jnp.abs(p_ships - jnp.floor(p_src * 0.5)) < 1e-6))))
+        check("every FOREIGN CAPTURE launch sent a size distinct from both ALL's "
+              "and HALF's (the de-aliasing rule, on realized data)",
+              collide == 0, f"violations={collide} of {n_cap_f} foreign CAPTURE launches")
+    else:
+        info("foreign CAPTURE launches in the pool",
+             "0 -- untrained sampling did not reach the FLOOR <= gap < src band; "
+             "section L proves the rule over the whole (src, gap) grid")
 
     # ---- Unit level: one definition of size, legality decided from it ----
     s = _sizes(20.0, 5.0)
@@ -500,11 +519,13 @@ def test_fleet_size_floor(model, params, state, data):
           "500-ship source (size legality did not swallow the ledger gate)",
           not bool(jnp.any(m_sat[:SHIP_ACTION_WAIT])), f"mask={[bool(v) for v in m_sat]}")
 
-    # KNOWN RESIDUAL, asserted as a property of the SIZES (which will stay true)
-    # rather than of legality (which the follow-up fix is expected to change).
-    # These two coincidences are what keeps ship_action_alias_frac_foreign off
-    # zero after the repair; unlike the round-up they are coincidences of the
-    # REQUIREMENT, not sizes manufactured by a resize.
+    # THE TWO SIZE COINCIDENCES, still asserted as properties of the SIZES.
+    # compute_send_sizes is unchanged by the de-aliasing -- the sizes still
+    # collide, it is LEGALITY that now refuses the duplicate. Keeping these as
+    # size checks is deliberate: they document WHY the distinctness rule exists,
+    # and they are the premise the two legality checks below rest on. Unlike the
+    # round-up these are coincidences of the REQUIREMENT, not sizes manufactured
+    # by a resize, so they cannot be fixed in the size function.
     check("ALL and CAPTURE necessarily send the same size when gap >= src "
           "(min(gap, src) == src)",
           float(_sizes(12.0, 40.0)[1]) == float(_sizes(12.0, 40.0)[2]),
@@ -512,10 +533,29 @@ def test_fleet_size_floor(model, params, state, data):
     check("HALF and CAPTURE necessarily coincide when gap == floor(src/2)",
           float(_sizes(24.0, 12.0)[0]) == float(_sizes(24.0, 12.0)[2]),
           f"sizes={[float(v) for v in _sizes(24.0, 12.0)]}")
+
+    # ...and now the legality consequence, for both coincidences. This was an
+    # [INFO] until the size-distinctness rule landed; it is the assertion that
+    # rule exists to make true.
     res = [bool(v) for v in _ship_mask(False, True, 12.0, 40.0)[:SHIP_ACTION_WAIT]]
-    info("ALL/CAPTURE at gap >= src are currently BOTH legal (foreign src=12, "
-         "gap=40)", f"legal HALF/ALL/CAPTURE={res} -- the surviving alias, "
-                    "de-aliasing it is the held-back follow-up")
+    check("DE-ALIASING: CAPTURE is ILLEGAL at gap >= src, where it merely "
+          "duplicates ALL (foreign src=12, gap=40 -> only ALL legal)",
+          res == [False, True, False], f"legal HALF/ALL/CAPTURE={res}")
+    # src=24, gap=12: HALF and CAPTURE both send 12, both clear the floor, so
+    # here the duplicate is HALF's rather than ALL's. HALF is the earlier action
+    # so it stays legal and CAPTURE is refused.
+    res2 = [bool(v) for v in _ship_mask(False, True, 24.0, 12.0)[:SHIP_ACTION_WAIT]]
+    check("DE-ALIASING: CAPTURE is ILLEGAL at gap == floor(src/2) too, where it "
+          "duplicates HALF (foreign src=24, gap=12 -> HALF and ALL legal)",
+          res2 == [True, True, False], f"legal HALF/ALL/CAPTURE={res2}")
+    # The de-aliasing applies to own targets too, where the floor does not gate:
+    # HALF sends 6 and is legal, so CAPTURE's equal 6 is the duplicate that goes.
+    # (Section L measures whether the "already-legal" qualifier ever changes an
+    # outcome -- it does not, which is a fact worth knowing rather than assuming.)
+    res3 = [bool(v) for v in _ship_mask(True, True, 12.0, 6.0)[:SHIP_ACTION_WAIT]]
+    check("DE-ALIASING applies on OWN targets as well: own src=12, gap=6 keeps "
+          "HALF legal at 6 and drops CAPTURE's duplicate 6",
+          res3 == [True, True, False], f"legal HALF/ALL/CAPTURE={res3}")
 
 
 # ============================================================
@@ -555,6 +595,105 @@ def test_massing_legal():
     check("POS CONTROL: at src=100/gap=40 the three foreign actions send three "
           "DISTINCT sizes [50, 100, 40]",
           big == [50.0, 100.0, 40.0] and len(set(big)) == 3, f"sizes={big}")
+
+
+# ============================================================
+# L. The ship-action mask, proved exhaustively over (src, gap, own)
+# ============================================================
+def test_ship_action_mask_exhaustive():
+    print("\n=== L. compute_ship_action_mask: exhaustive property proof ===")
+    print("    The de-aliasing (CAPTURE illegal when its size duplicates an")
+    print("    ALREADY-LEGAL action's) is a claim about EVERY decision, so it is")
+    print("    checked on every decision the function can face rather than on a")
+    print("    fixture's sample. Grid = src, gap in [0,60] x own in {F,T}.")
+    print("    This is deliberately NOT an aggregate over a rollout: an aggregate")
+    print("    like mean_distinct_sizes_foreign moves between two arms because the")
+    print("    arms visit DIFFERENT STATES, so it cannot isolate a per-decision")
+    print("    invariance. Enumeration can, and is strictly stronger.")
+
+    GRID = 61                                     # src, gap in 0..60
+    axis = jnp.arange(GRID, dtype=jnp.float32)
+    src = jnp.repeat(axis, GRID)                  # (GRID^2,)
+    gap = jnp.tile(axis, GRID)
+    src = jnp.concatenate([src, src])             # own = False block, then True
+    gap = jnp.concatenate([gap, gap])
+    own = jnp.concatenate([jnp.zeros(GRID * GRID, bool), jnp.ones(GRID * GRID, bool)])
+    N = int(src.shape[0])
+
+    sizes = jax.vmap(compute_send_sizes)(src, gap)                    # (N, 3)
+    mask = compute_ship_action_mask(own, jnp.ones(N, bool), sizes)    # (N, 4)
+    legal = mask[:, :SHIP_ACTION_WAIT]                                # (N, 3)
+    print(f"    grid = {N} (src, gap, own) combinations")
+
+    # --- 1. WAIT is always legal: no row can be fully masked (softmax NaN). ---
+    check("WAIT is legal in all cases (no all-masked ship row is reachable)",
+          bool(jnp.all(mask[:, SHIP_ACTION_WAIT])),
+          f"{int(jnp.sum(~mask[:, SHIP_ACTION_WAIT]))} of {N} rows had WAIT masked")
+
+    # --- 2. THE THEOREM: no two legal actions ever send the same size. ---
+    pair = jnp.triu(jnp.ones((3, 3), bool), 1)                       # i < j
+    same = ((jnp.abs(sizes[:, :, None] - sizes[:, None, :]) < 1e-6)
+            & legal[:, :, None] & legal[:, None, :] & pair)
+    n_dup_rows = int(jnp.sum(jnp.any(same, axis=(1, 2))))
+    check("no two LEGAL actions ever send the same size (aliasing is 0 by "
+          "construction, not by measurement)",
+          n_dup_rows == 0, f"{n_dup_rows} of {N} combinations had a duplicate pair")
+
+    # --- 3. Every legal action's size respects the floor / non-emptiness. ---
+    bad_floor = int(jnp.sum(legal & (sizes < MIN_SOURCE_SHIPS) & ~own[:, None]))
+    check(f"every legal FOREIGN action sends >= MIN_SOURCE_SHIPS={MIN_SOURCE_SHIPS:.0f}",
+          bad_floor == 0, f"{bad_floor} legal foreign actions were sub-floor")
+    bad_empty = int(jnp.sum(legal & (sizes <= 0.0)))
+    check("no legal action sends 0 ships (own-target sends need only be non-empty)",
+          bad_empty == 0, f"{bad_empty} legal actions sent 0")
+
+    # --- 4. NOTHING EXPRESSIBLE WAS LOST. The de-aliasing may only remove an
+    # action whose size another LEGAL action already offers, so the SET of
+    # reachable send sizes must be identical to a permissive reference mask that
+    # applies only the floor and the ownership rule. This is the check that would
+    # catch the rule over-firing and silently shrinking the action space.
+    size_ok = (sizes >= MIN_SOURCE_SHIPS) | own[:, None]
+    usable = size_ok & (sizes > 0.0)
+    own_rule = jnp.stack([jnp.ones(N, bool), jnp.ones(N, bool), ~own], axis=1)
+    perm = usable & own_rule                        # permissive: no distinctness
+    check("legal is a SUBSET of the permissive reference (the rule only ever "
+          "removes actions, never adds one)",
+          not bool(jnp.any(legal & ~perm)),
+          f"{int(jnp.sum(legal & ~perm))} actions legal but not permissible")
+    covered = jnp.any((jnp.abs(sizes[:, :, None] - sizes[:, None, :]) < 1e-6)
+                      & legal[:, None, :], axis=2)  # (N,3): size matched by a legal action
+    n_lost = int(jnp.sum(perm & ~covered))
+    check("every send size the permissive mask allows is still reachable through "
+          "SOME legal action (no expressible send was lost)",
+          n_lost == 0, f"{n_lost} permissible sizes became unreachable")
+
+    # --- 5. VACUITY GUARD. Checks 2 and 4 are trivially true if the distinctness
+    # term never fires on this grid. Count where it actually binds.
+    n_bind = int(jnp.sum(jnp.any(perm & ~legal, axis=1)))
+    check("NEG CONTROL: the distinctness term actually BINDS on this grid, so the "
+          "properties above are not vacuous",
+          n_bind > 0, "the rule never fired -- checks 2 and 4 prove nothing")
+    info("combinations where distinctness removed an action",
+         f"{n_bind} of {N} ({100.0 * n_bind / N:.1f}%)")
+
+    # Does the "already-legal" qualifier ever change an outcome? Compare against
+    # the naive rule (distinct from every OTHER action's size, legal or not). If
+    # the counts match, the qualifier is non-binding here -- worth measuring
+    # rather than assuming, since a change to the floor could make it bite.
+    naive_dup = jnp.any((jnp.abs(sizes[:, 2:3] - sizes[:, :2]) < 1e-6), axis=1)
+    naive_cap = usable[:, 2] & ~own & ~naive_dup
+    n_differ = int(jnp.sum(naive_cap != legal[:, SHIP_ACTION_CAPTURE]))
+    info("combinations where 'already-legal' differs from a naive 'every other "
+         "action' rule", f"{n_differ} of {N} -- the qualifier is "
+         f"{'LOAD-BEARING here' if n_differ else 'non-binding under the current floor'}")
+
+    # --- 6. The ledger gate is upstream of all size reasoning. ---
+    sat = compute_ship_action_mask(own, jnp.zeros(N, bool), sizes)
+    check("has_free_target=False leaves ONLY WAIT for every (src, gap, own) -- "
+          "size legality did not swallow the ledger gate",
+          not bool(jnp.any(sat[:, :SHIP_ACTION_WAIT]))
+          and bool(jnp.all(sat[:, SHIP_ACTION_WAIT])),
+          f"{int(jnp.sum(sat[:, :SHIP_ACTION_WAIT]))} non-WAIT actions survived saturation")
 
 
 # ============================================================
@@ -939,6 +1078,7 @@ def main():
         test_target_mask_coherence(state, data)
         test_fleet_size_floor(model, params, state, data)
     test_massing_legal()
+    test_ship_action_mask_exhaustive()
     test_windowed_requirement()
     test_blend_advantages()
     test_dead_slot(model, params, state, arng)
