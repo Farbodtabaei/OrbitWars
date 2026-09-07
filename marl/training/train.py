@@ -48,7 +48,12 @@ NUM_AGENTS_PER_GAME = 2
 # ============================================================
 # Checkpointing
 # ============================================================
-CHECKPOINT_DIR = "checkpoints"
+# Overridable by env var because the two call sites take it as a DEFAULT ARGUMENT,
+# and Python binds defaults at def time -- so reassigning train.CHECKPOINT_DIR from a
+# notebook after import silently does nothing and the run writes to the ephemeral
+# local dir anyway. On Colab point this at Drive:
+#   os.environ["ORBITWARS_CHECKPOINT_DIR"] = "/content/drive/MyDrive/orbitwars/checkpoints"
+CHECKPOINT_DIR = os.environ.get("ORBITWARS_CHECKPOINT_DIR", "checkpoints")
 CHECKPOINT_EVERY = 25          # save every 25 iterations
 KEEP_LAST_N_CHECKPOINTS = 5    # rolling window, avoid unbounded disk usage
 RESUME_FROM_CHECKPOINT = True  # if a checkpoint exists, resume from it automatically
@@ -58,7 +63,10 @@ RESUME_FROM_CHECKPOINT = True  # if a checkpoint exists, resume from it automati
 # ============================================================
 WANDB_PROJECT = "orbit-wars-marl"
 WANDB_RUN_NAME = None  # None = auto-generated; set a string to name it explicitly
-WANDB_MODE = "online"  # "online" (needs internet), "offline" (syncs later via `wandb sync`), or "disabled"
+# "online" (needs internet), "offline" (syncs later via `wandb sync`), or "disabled".
+# Read from the env because wandb.init(mode=...) takes precedence over wandb's own
+# WANDB_MODE env var -- without this, setting WANDB_MODE in a Colab cell is ignored.
+WANDB_MODE = os.environ.get("WANDB_MODE", "online")
 
 
 def make_configuration():

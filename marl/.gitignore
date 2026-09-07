@@ -1,0 +1,9 @@
+# Packaging artifacts from `pip install -e .` (created on Colab too)
+*.egg-info/
+build/
+dist/
+
+# Training outputs. *.pkl is already ignored at the repo root, but the
+# directory itself and W&B's offline run cache are not.
+checkpoints/
+wandb/
