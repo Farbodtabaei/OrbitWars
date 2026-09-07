@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbitwars-marl"
+version = "0.2.0"
+description = "MAPPO multi-agent RL for OrbitWars: per-planet agents with source self-attention and COMA counterfactual credit"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+
+# Version floors, not pins. Colab ships a jax build wired to its own CUDA
+# plugins, and pinning jax here would make pip replace that build with a
+# CPU-only wheel -- the single most common way a Colab RL run silently loses
+# the GPU. Install with the base extra on Colab and leave its jax alone.
+dependencies = [
+    "jax>=0.4.35",
+    "flax>=0.10.0",
+    "optax>=0.2.4",
+    "numpy>=1.26",
+    "wandb>=0.17",
+]
+
+[project.optional-dependencies]
+# Local/from-scratch CPU install (no GPU present).
+cpu = ["jax[cpu]>=0.4.35"]
+# Only for a machine that does NOT already have a CUDA-wired jax. Do NOT use
+# this on Colab; check jax.devices() first.
+cuda = ["jax[cuda12]>=0.4.35"]
+# tests/plot_training_log.py only.
+dev = ["matplotlib>=3.8"]
+
+[project.scripts]
+orbitwars-train = "training.train:train"
+
+# These are implicit namespace packages (no __init__.py), so discovery needs
+# namespaces = true. An editable install is strongly preferred: the top-level
+# names (models, training, features) are generic enough to collide with other
+# site-packages if installed non-editable.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["engine*", "features*", "models*", "physics*", "training*"]
+namespaces = true
