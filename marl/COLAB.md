@@ -180,9 +180,9 @@ recovering from a dropped Colab session is just: re-mount Drive, re-run cells 2â
 
 Two things to know about resuming:
 
-- **It restores the optimizer state, not the W&B run.** You get a new run in the dashboard
-  starting at the resumed step number. Pass `WANDB_RUN_NAME` / `wandb.init(resume=...)` if you
-  want one continuous curve.
+- **It restores the optimizer state and rejoins the same W&B run.** The run id is persisted as
+  `wandb_run_id` in the checkpoint directory, so resuming continues one curve instead of
+  starting a fresh run. Delete that file if you deliberately want a new run.
 - **Lower `CHECKPOINT_EVERY` if iterations are slow.** 25 iterations is the wrong granularity
   if an iteration takes minutes â€” read the `time=...s` field the loop prints on iteration 1 and
   size it so you lose at most ~20 minutes to a disconnect.

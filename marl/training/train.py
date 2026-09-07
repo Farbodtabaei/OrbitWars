@@ -153,6 +153,54 @@ def load_checkpoint(path: str):
     return data["params"], data["opt_state"], data["iteration"]
 
 
+def _rescue_save(params, opt_state, last_completed: int, last_saved: int):
+    """Best-effort checkpoint when the loop exits abnormally.
+
+    Guarded, and deliberately never allowed to raise: make_train_step donates the
+    params/opt_state buffers, so if the jitted step itself was what failed (an
+    OOM, typically) those buffers are already invalidated and pickling them would
+    throw a second, misleading error on top of the real one.
+    """
+    if last_completed < 0:
+        print("  [nothing to save -- no iteration completed yet]")
+        return
+    if last_completed == last_saved:
+        print(f"  [iteration {last_completed} is already checkpointed]")
+        return
+    try:
+        save_checkpoint(params, opt_state, last_completed)
+    except Exception as exc:
+        print(f"  [rescue checkpoint FAILED: {type(exc).__name__}: {exc}]")
+        print("  [expected if the jitted step raised -- its input buffers are donated;")
+        print(f"   the last durable checkpoint is iteration {last_saved}]")
+
+
+def get_or_create_wandb_run_id(checkpoint_dir: str = CHECKPOINT_DIR):
+    """Returns a W&B run id that is STABLE across resumes.
+
+    wandb.init(resume="allow") can only rejoin a run if it is given that run's
+    id, and the id has to survive the process that created it. This persists it
+    as a file next to the checkpoints, so "resume training" and "resume the W&B
+    run" recover from the same directory.
+
+    Without this, resuming silently started a brand-new W&B run: the id was a
+    fresh uuid4 on a cold start (never written down, so unrecoverable) and None
+    on a resume -- and id=None makes wandb mint another random id, which
+    resume="allow" then has nothing to attach to.
+    """
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    path = os.path.join(checkpoint_dir, "wandb_run_id")
+    if os.path.exists(path):
+        with open(path) as f:
+            run_id = f.read().strip()
+        if run_id:
+            return run_id
+    run_id = str(uuid.uuid4())
+    with open(path, "w") as f:
+        f.write(run_id)
+    return run_id
+
+
 def _compute_capture_stats(state, raw_next_state, action_blocks, transition_data, num_agents):
     """
     attempted / succeeded only — capture_attribution removed (was a biased,
@@ -442,12 +490,17 @@ def train():
             opt_state = jax.device_put(loaded_opt_state)
             start_iteration = loaded_iteration + 1
 
+    # A STABLE id, read back from the checkpoint dir on a resume, so resuming
+    # training rejoins the same W&B run instead of starting a fresh one.
+    run_id = get_or_create_wandb_run_id()
+    print(f"W&B: mode={WANDB_MODE}, run id={run_id}"
+          + (f", resuming at iteration {start_iteration}" if start_iteration else ""))
     wandb.init(
         project=WANDB_PROJECT,
         name=WANDB_RUN_NAME,
         mode=WANDB_MODE,
         resume="allow",
-        id=str(uuid.uuid4()) if start_iteration == 0 else None,
+        id=run_id,
         config={
             "num_envs": NUM_ENVS,
             "rollout_steps": ROLLOUT_STEPS,
@@ -467,279 +520,305 @@ def train():
     train_step_fn = make_train_step(model, optimizer, NUM_MINIBATCHES, PPO_EPOCHS)
     shuffle_rng_master = jax.random.PRNGKey(999 + start_iteration)
 
-    for iteration in range(start_iteration, NUM_ITERATIONS):
-        t0 = time.time()
-        shuffle_rng_master, shuffle_rng = jax.random.split(shuffle_rng_master)
+    # Crash/interrupt bookkeeping. Without this, Ctrl-C or an OOM lost every
+    # iteration since the last scheduled save (up to CHECKPOINT_EVERY - 1 of
+    # them) and never called wandb.finish(), leaving the run marked running
+    # forever online and its offline directory unfinalized.
+    last_completed = start_iteration - 1
+    last_saved = start_iteration - 1
+    exit_code = 0
+    try:
+        for iteration in range(start_iteration, NUM_ITERATIONS):
+            t0 = time.time()
+            shuffle_rng_master, shuffle_rng = jax.random.split(shuffle_rng_master)
 
-        params, opt_state, states, step_rngs, rollout, last_info, mean_info, rollout_metrics = train_step_fn(
-            params, opt_state, states, step_rngs, shuffle_rng
-        )
-        jax.block_until_ready(params)
+            params, opt_state, states, step_rngs, rollout, last_info, mean_info, rollout_metrics = train_step_fn(
+                params, opt_state, states, step_rngs, shuffle_rng
+            )
+            jax.block_until_ready(params)
 
-        elapsed = time.time() - t0
-        mean_reward = float(jnp.mean(rollout.reward))
+            elapsed = time.time() - t0
+            mean_reward = float(jnp.mean(rollout.reward))
 
-        ship_action_counts = jnp.bincount(
-            rollout.ship_action[rollout.is_active_agent], length=4  # HALF, ALL, CAPTURE, WAIT
-        )
-        total_active = jnp.maximum(jnp.sum(ship_action_counts), 1)
+            ship_action_counts = jnp.bincount(
+                rollout.ship_action[rollout.is_active_agent], length=4  # HALF, ALL, CAPTURE, WAIT
+            )
+            total_active = jnp.maximum(jnp.sum(ship_action_counts), 1)
 
-        # --- cooperation + early-win diagnostics (aggregated over the rollout) ---
-        total_terminations = jnp.maximum(jnp.sum(rollout_metrics["terminated"]), 1.0)
-        total_eliminations = jnp.sum(rollout_metrics["elim_terminated"])
-        total_launches = jnp.maximum(jnp.sum(rollout_metrics["total_launches"]), 1.0)
-        # early_win_rate: of games that FINISHED this rollout, the fraction won
-        # by elimination (a wipe) rather than dragging to timeout.
-        early_win_rate = float(total_eliminations / total_terminations)
-        # elim_earliness: mean fraction of the clock still left at the wipe.
-        elim_earliness = float(
-            jnp.sum(rollout_metrics["elim_frac_left"]) / jnp.maximum(total_eliminations, 1.0)
-        )
-        # double_target_frac: fraction of launched fleets that redundantly pile
-        # onto a target a sibling already covers — WITHIN a step and actually
-        # CO-ARRIVING (exact ETA test) plus ACROSS steps against fleets already in
-        # flight. The claim ledger targets the first; arrival-window sizing targets
-        # the second. This is the headline number.
-        same_target_redundant = jnp.sum(rollout_metrics["same_target_redundant"])
-        same_window_bucketed = jnp.sum(rollout_metrics["same_window_bucketed"])
-        same_window_exact = jnp.sum(rollout_metrics["same_window_exact"])
-        cross_step_redundant = jnp.sum(rollout_metrics["cross_step_redundant"])
-        double_target_frac = float((same_window_exact + cross_step_redundant) / total_launches)
-        same_window_double_frac = float(same_window_exact / total_launches)
-        cross_step_double_frac = float(cross_step_redundant / total_launches)
-        # NOTE ON THE DENOMINATOR: cross_step_redundant is now FOREIGN-only (see
-        # rollout.py's redundant_inbound), while total_launches includes own-target
-        # reinforcement — which is ~74% of launches. So this fraction understates the
-        # rate among the launches it can describe by ~4x. It is kept on total_launches
-        # for continuity with the recorded baselines; read a CHANGE in it as a change
-        # in genuine foreign redundancy, not as a per-attack rate.
-        # same_target_double_frac counts same-step shared targets IGNORING arrival
-        # time, i.e. the old definition. Kept because the difference against
-        # same_window_double_frac is the sequenced-assault volume: launches at one
-        # target from different ranges, which the bucketed ledger deliberately
-        # allows. A rise here with same_window flat is coordination, not waste.
-        same_target_double_frac = float(same_target_redundant / total_launches)
-        # bucket_leakage_*: co-arriving overkill the LEDGER cannot see, because the
-        # pair straddles a claim-bucket edge. Guaranteed >= 0 (same-bucket is a
-        # subset of co-arriving, as long as CLAIM_BUCKET_WIDTH-1 <=
-        # ARRIVAL_WINDOW_HALF). If this grows while same_window_double_frac is flat,
-        # the ledger's fixed-width bucketing is the thing to revisit — not the
-        # credit assignment.
-        #
-        # _frac is per launch, comparable with the other *_frac series. _share is
-        # per co-arrival, and is the one to read against a chance baseline: with
-        # ETAs roughly uniform on [0, 40) and width 8, ~0.44 of genuine co-arrivals
-        # straddle an edge with no policy behaviour involved. Near 0.44 => fixed
-        # bucketing artifact, and widening the support would buy an artifact
-        # correction, not a behavioural one. Well clear of 0.44 => the policy is
-        # actually learning to straddle edges, which is what would earn the
-        # false-saturation risk of a wider read. Treat 0.44 as a reference point,
-        # not a null: siblings aiming at one target have ETAs correlated through
-        # their distances to it, so independence does not hold.
-        bucket_leakage_frac = float(
-            (same_window_exact - same_window_bucketed) / total_launches
-        )
-        bucket_leakage_share = float(
-            (same_window_exact - same_window_bucketed) / same_window_exact
-        ) if float(same_window_exact) > 0.0 else 0.0
-        # mean_fleet_size: the direct readout on the size-1/2 trickle problem.
-        mean_fleet_size = float(jnp.sum(rollout_metrics["ships_launched"]) / total_launches)
-        # Ship-action SIZE DEGENERACY — now a REGRESSION GUARD. Distinct ship actions
-        # used to produce identical send sizes because the fleet-size floor rounded up
-        # AFTER the action was chosen; mean_distinct_sizes near 1.0 (against
-        # mean_legal_ship_actions of 2-3) meant the head was choosing among outcomes
-        # it could not distinguish, so the entropy bonus pushed toward uniform over
-        # duplicates and COMA split credit across identical consequences. The floor is
-        # now a LEGALITY condition on each action's own size (no round-up anywhere),
-        # so these should sit close together. Pre-repair: 1.606 distinct of 2.243
-        # legal, ship_action_alias_frac_foreign 0.765.
-        #
-        # A small residual is EXPECTED and is a different kind: ALL and CAPTURE
-        # genuinely coincide when the gap exceeds the whole garrison, and HALF meets
-        # CAPTURE when the gap is exactly half of it. Those are coincidences of the
-        # requirement, not manufactured sizes. If the foreign series stays high,
-        # de-aliasing those surviving pairs is the follow-up.
-        #
-        # Read the _foreign series as the headline. An own-target HALF and ALL both
-        # collapse to `src` below the floor, which is a genuine degeneracy but a
-        # separate one, and own-target transfers are frequent enough to swamp the
-        # pooled figure.
-        size_probe_count = jnp.sum(rollout_metrics["size_probe_count"])
-        foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
-        _sp = jnp.maximum(size_probe_count, 1.0)
-        mean_distinct_sizes = float(jnp.sum(rollout_metrics["distinct_sizes_sum"]) / _sp)
-        mean_legal_ship_actions = float(jnp.sum(rollout_metrics["legal_actions_sum"]) / _sp)
-        ship_action_alias_frac = float(jnp.sum(rollout_metrics["aliased_count"]) / _sp)
-        ship_action_alias_frac_foreign = float(
-            jnp.sum(rollout_metrics["aliased_foreign_count"])
-            / jnp.maximum(foreign_probe_count, 1.0)
-        )
-        # PRE-REPAIR BASELINE for the two predictions the size repair has to satisfy.
-        # Logged now, before the repair, because a before/after comparison needs the
-        # before — and this run is the only chance to record it.
-        #
-        # capture_share_foreign_gap_ge_floor is the sharp one. CAPTURE is the ONLY
-        # requirement-aware ship action, and the round-up erases it exactly where
-        # gap < FLOOR. So restricted to gap >= FLOOR — where the round-up is NOT
-        # erasing it — this share is what the policy does when it genuinely has the
-        # choice. If the repair works, the unrestricted share rises toward it.
-        #
-        # The ships/required ratio is SPLIT BY SUFFICIENCY, because the pooled form
-        # conflates two opposite errors: it sits near 0.5, dominated by hopeless
-        # attacks on targets far beyond reach, which masks overkill at soft ones. So
-        # "should fall toward 1" is not even the right direction for the pooled ratio.
-        #   sufficient_share_foreign  — fraction of foreign launches that could
-        #       actually take the target. Under-sending shows up here.
-        #   overshoot_foreign         — ships/required among those that could.
-        #       Overkill shows up here, and 1.0 is the ideal.
-        # Denominator is required_GROSS, not `required`: `required` subtracts inbound
-        # friendlies and clamps at 1.0, so at a covered target it is identically 1.0
-        # and the ratio would just restate the ship count.
-        foreign_launches = jnp.sum(rollout_metrics["foreign_launches"])
-        foreign_gap_ge_floor = jnp.sum(rollout_metrics["foreign_gap_ge_floor"])
-        capture_share_foreign = float(
-            jnp.sum(rollout_metrics["capture_foreign"]) / jnp.maximum(foreign_launches, 1.0)
-        )
-        capture_share_foreign_gap_ge_floor = float(
-            jnp.sum(rollout_metrics["capture_foreign_gap_ge_floor"])
-            / jnp.maximum(foreign_gap_ge_floor, 1.0)
-        )
-        # BOTH SHARES ABOVE ARE NOW INVALID ACROSS THE gap >= src DE-ALIASING. CAPTURE
-        # is legal on a foreign target only when the gap clears the floor AND falls
-        # short of the garrison, so both denominators contain launches where CAPTURE
-        # could not have been chosen, and both shares fall MECHANICALLY. The recorded
-        # 0.372 / 0.469 readings do not compare to anything measured after that change;
-        # capture_share_foreign_capture_legal is the population that does, being
-        # exactly where the action is available.
-        foreign_capture_legal_pop = jnp.sum(rollout_metrics["foreign_capture_legal_pop"])
-        capture_share_foreign_capture_legal = float(
-            jnp.sum(rollout_metrics["capture_foreign_capture_legal"])
-            / jnp.maximum(foreign_capture_legal_pop, 1.0)
-        )
-        # The band the de-aliasing touches, MEASURED. Sufficiency is only an upper
-        # bound on it: gap is net of friendly inbound and sibling commitments, so
-        # gap >= src implies insufficiency but not conversely, with slack exactly
-        # friendly_win + already -- the two quantities the bucketed ledger and the
-        # covered gate made bite harder. Decision level is the one that predicts
-        # mean_legal_ship_actions_foreign, since that is the population it averages
-        # over.
-        gap_ge_src_share_foreign_dec = float(
-            jnp.sum(rollout_metrics["foreign_dec_gap_ge_src"])
-            / jnp.maximum(jnp.sum(rollout_metrics["foreign_probe_count"]), 1.0)
-        )
-        gap_ge_src_share_foreign = float(
-            jnp.sum(rollout_metrics["foreign_gap_ge_src"])
-            / jnp.maximum(foreign_launches, 1.0)
-        )
-        ships_over_required_foreign = float(
-            jnp.sum(rollout_metrics["foreign_ships_sum"])
-            / jnp.maximum(jnp.sum(rollout_metrics["foreign_required_gross_sum"]), 1.0)
-        )
-        sufficient_share_foreign = float(
-            jnp.sum(rollout_metrics["foreign_sufficient"]) / jnp.maximum(foreign_launches, 1.0)
-        )
-        overshoot_foreign = float(
-            jnp.sum(rollout_metrics["foreign_suff_ships_sum"])
-            / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_req_sum"]), 1.0)
-        )
+            # --- cooperation + early-win diagnostics (aggregated over the rollout) ---
+            total_terminations = jnp.maximum(jnp.sum(rollout_metrics["terminated"]), 1.0)
+            total_eliminations = jnp.sum(rollout_metrics["elim_terminated"])
+            total_launches = jnp.maximum(jnp.sum(rollout_metrics["total_launches"]), 1.0)
+            # early_win_rate: of games that FINISHED this rollout, the fraction won
+            # by elimination (a wipe) rather than dragging to timeout.
+            early_win_rate = float(total_eliminations / total_terminations)
+            # elim_earliness: mean fraction of the clock still left at the wipe.
+            elim_earliness = float(
+                jnp.sum(rollout_metrics["elim_frac_left"]) / jnp.maximum(total_eliminations, 1.0)
+            )
+            # double_target_frac: fraction of launched fleets that redundantly pile
+            # onto a target a sibling already covers — WITHIN a step and actually
+            # CO-ARRIVING (exact ETA test) plus ACROSS steps against fleets already in
+            # flight. The claim ledger targets the first; arrival-window sizing targets
+            # the second. This is the headline number.
+            same_target_redundant = jnp.sum(rollout_metrics["same_target_redundant"])
+            same_window_bucketed = jnp.sum(rollout_metrics["same_window_bucketed"])
+            same_window_exact = jnp.sum(rollout_metrics["same_window_exact"])
+            cross_step_redundant = jnp.sum(rollout_metrics["cross_step_redundant"])
+            double_target_frac = float((same_window_exact + cross_step_redundant) / total_launches)
+            same_window_double_frac = float(same_window_exact / total_launches)
+            cross_step_double_frac = float(cross_step_redundant / total_launches)
+            # NOTE ON THE DENOMINATOR: cross_step_redundant is now FOREIGN-only (see
+            # rollout.py's redundant_inbound), while total_launches includes own-target
+            # reinforcement — which is ~74% of launches. So this fraction understates the
+            # rate among the launches it can describe by ~4x. It is kept on total_launches
+            # for continuity with the recorded baselines; read a CHANGE in it as a change
+            # in genuine foreign redundancy, not as a per-attack rate.
+            # same_target_double_frac counts same-step shared targets IGNORING arrival
+            # time, i.e. the old definition. Kept because the difference against
+            # same_window_double_frac is the sequenced-assault volume: launches at one
+            # target from different ranges, which the bucketed ledger deliberately
+            # allows. A rise here with same_window flat is coordination, not waste.
+            same_target_double_frac = float(same_target_redundant / total_launches)
+            # bucket_leakage_*: co-arriving overkill the LEDGER cannot see, because the
+            # pair straddles a claim-bucket edge. Guaranteed >= 0 (same-bucket is a
+            # subset of co-arriving, as long as CLAIM_BUCKET_WIDTH-1 <=
+            # ARRIVAL_WINDOW_HALF). If this grows while same_window_double_frac is flat,
+            # the ledger's fixed-width bucketing is the thing to revisit — not the
+            # credit assignment.
+            #
+            # _frac is per launch, comparable with the other *_frac series. _share is
+            # per co-arrival, and is the one to read against a chance baseline: with
+            # ETAs roughly uniform on [0, 40) and width 8, ~0.44 of genuine co-arrivals
+            # straddle an edge with no policy behaviour involved. Near 0.44 => fixed
+            # bucketing artifact, and widening the support would buy an artifact
+            # correction, not a behavioural one. Well clear of 0.44 => the policy is
+            # actually learning to straddle edges, which is what would earn the
+            # false-saturation risk of a wider read. Treat 0.44 as a reference point,
+            # not a null: siblings aiming at one target have ETAs correlated through
+            # their distances to it, so independence does not hold.
+            bucket_leakage_frac = float(
+                (same_window_exact - same_window_bucketed) / total_launches
+            )
+            bucket_leakage_share = float(
+                (same_window_exact - same_window_bucketed) / same_window_exact
+            ) if float(same_window_exact) > 0.0 else 0.0
+            # mean_fleet_size: the direct readout on the size-1/2 trickle problem.
+            mean_fleet_size = float(jnp.sum(rollout_metrics["ships_launched"]) / total_launches)
+            # Ship-action SIZE DEGENERACY — now a REGRESSION GUARD. Distinct ship actions
+            # used to produce identical send sizes because the fleet-size floor rounded up
+            # AFTER the action was chosen; mean_distinct_sizes near 1.0 (against
+            # mean_legal_ship_actions of 2-3) meant the head was choosing among outcomes
+            # it could not distinguish, so the entropy bonus pushed toward uniform over
+            # duplicates and COMA split credit across identical consequences. The floor is
+            # now a LEGALITY condition on each action's own size (no round-up anywhere),
+            # so these should sit close together. Pre-repair: 1.606 distinct of 2.243
+            # legal, ship_action_alias_frac_foreign 0.765.
+            #
+            # A small residual is EXPECTED and is a different kind: ALL and CAPTURE
+            # genuinely coincide when the gap exceeds the whole garrison, and HALF meets
+            # CAPTURE when the gap is exactly half of it. Those are coincidences of the
+            # requirement, not manufactured sizes. If the foreign series stays high,
+            # de-aliasing those surviving pairs is the follow-up.
+            #
+            # Read the _foreign series as the headline. An own-target HALF and ALL both
+            # collapse to `src` below the floor, which is a genuine degeneracy but a
+            # separate one, and own-target transfers are frequent enough to swamp the
+            # pooled figure.
+            size_probe_count = jnp.sum(rollout_metrics["size_probe_count"])
+            foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
+            _sp = jnp.maximum(size_probe_count, 1.0)
+            mean_distinct_sizes = float(jnp.sum(rollout_metrics["distinct_sizes_sum"]) / _sp)
+            mean_legal_ship_actions = float(jnp.sum(rollout_metrics["legal_actions_sum"]) / _sp)
+            ship_action_alias_frac = float(jnp.sum(rollout_metrics["aliased_count"]) / _sp)
+            ship_action_alias_frac_foreign = float(
+                jnp.sum(rollout_metrics["aliased_foreign_count"])
+                / jnp.maximum(foreign_probe_count, 1.0)
+            )
+            # PRE-REPAIR BASELINE for the two predictions the size repair has to satisfy.
+            # Logged now, before the repair, because a before/after comparison needs the
+            # before — and this run is the only chance to record it.
+            #
+            # capture_share_foreign_gap_ge_floor is the sharp one. CAPTURE is the ONLY
+            # requirement-aware ship action, and the round-up erases it exactly where
+            # gap < FLOOR. So restricted to gap >= FLOOR — where the round-up is NOT
+            # erasing it — this share is what the policy does when it genuinely has the
+            # choice. If the repair works, the unrestricted share rises toward it.
+            #
+            # The ships/required ratio is SPLIT BY SUFFICIENCY, because the pooled form
+            # conflates two opposite errors: it sits near 0.5, dominated by hopeless
+            # attacks on targets far beyond reach, which masks overkill at soft ones. So
+            # "should fall toward 1" is not even the right direction for the pooled ratio.
+            #   sufficient_share_foreign  — fraction of foreign launches that could
+            #       actually take the target. Under-sending shows up here.
+            #   overshoot_foreign         — ships/required among those that could.
+            #       Overkill shows up here, and 1.0 is the ideal.
+            # Denominator is required_GROSS, not `required`: `required` subtracts inbound
+            # friendlies and clamps at 1.0, so at a covered target it is identically 1.0
+            # and the ratio would just restate the ship count.
+            foreign_launches = jnp.sum(rollout_metrics["foreign_launches"])
+            foreign_gap_ge_floor = jnp.sum(rollout_metrics["foreign_gap_ge_floor"])
+            capture_share_foreign = float(
+                jnp.sum(rollout_metrics["capture_foreign"]) / jnp.maximum(foreign_launches, 1.0)
+            )
+            capture_share_foreign_gap_ge_floor = float(
+                jnp.sum(rollout_metrics["capture_foreign_gap_ge_floor"])
+                / jnp.maximum(foreign_gap_ge_floor, 1.0)
+            )
+            # BOTH SHARES ABOVE ARE NOW INVALID ACROSS THE gap >= src DE-ALIASING. CAPTURE
+            # is legal on a foreign target only when the gap clears the floor AND falls
+            # short of the garrison, so both denominators contain launches where CAPTURE
+            # could not have been chosen, and both shares fall MECHANICALLY. The recorded
+            # 0.372 / 0.469 readings do not compare to anything measured after that change;
+            # capture_share_foreign_capture_legal is the population that does, being
+            # exactly where the action is available.
+            foreign_capture_legal_pop = jnp.sum(rollout_metrics["foreign_capture_legal_pop"])
+            capture_share_foreign_capture_legal = float(
+                jnp.sum(rollout_metrics["capture_foreign_capture_legal"])
+                / jnp.maximum(foreign_capture_legal_pop, 1.0)
+            )
+            # The band the de-aliasing touches, MEASURED. Sufficiency is only an upper
+            # bound on it: gap is net of friendly inbound and sibling commitments, so
+            # gap >= src implies insufficiency but not conversely, with slack exactly
+            # friendly_win + already -- the two quantities the bucketed ledger and the
+            # covered gate made bite harder. Decision level is the one that predicts
+            # mean_legal_ship_actions_foreign, since that is the population it averages
+            # over.
+            gap_ge_src_share_foreign_dec = float(
+                jnp.sum(rollout_metrics["foreign_dec_gap_ge_src"])
+                / jnp.maximum(jnp.sum(rollout_metrics["foreign_probe_count"]), 1.0)
+            )
+            gap_ge_src_share_foreign = float(
+                jnp.sum(rollout_metrics["foreign_gap_ge_src"])
+                / jnp.maximum(foreign_launches, 1.0)
+            )
+            ships_over_required_foreign = float(
+                jnp.sum(rollout_metrics["foreign_ships_sum"])
+                / jnp.maximum(jnp.sum(rollout_metrics["foreign_required_gross_sum"]), 1.0)
+            )
+            sufficient_share_foreign = float(
+                jnp.sum(rollout_metrics["foreign_sufficient"]) / jnp.maximum(foreign_launches, 1.0)
+            )
+            overshoot_foreign = float(
+                jnp.sum(rollout_metrics["foreign_suff_ships_sum"])
+                / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_req_sum"]), 1.0)
+            )
 
-        # overshoot_foreign HAS A FLOOR-INDUCED LOWER BOUND and cannot reach 1.0.
-        # Wherever required_gross < MIN_SOURCE_SHIPS the smallest LEGAL foreign send
-        # already exceeds the requirement (3-ship neutral: required_gross 4, minimum
-        # legal send 10, so the ratio is >= 2.5 whatever the policy learns). There the
-        # metric measures the floor. Read req_ge_floor_share FIRST: it says how much of
-        # the foreign population survives the condition, and if it is small then
-        # overshoot_foreign is mostly floor arithmetic and only the _measurable variant
-        # is about behaviour.
-        req_ge_floor_share = float(
-            jnp.sum(rollout_metrics["foreign_req_ge_floor"])
-            / jnp.maximum(foreign_launches, 1.0)
-        )
-        overshoot_foreign_measurable = float(
-            jnp.sum(rollout_metrics["foreign_suff_meas_ships_sum"])
-            / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_meas_req_sum"]), 1.0)
-        )
+            # overshoot_foreign HAS A FLOOR-INDUCED LOWER BOUND and cannot reach 1.0.
+            # Wherever required_gross < MIN_SOURCE_SHIPS the smallest LEGAL foreign send
+            # already exceeds the requirement (3-ship neutral: required_gross 4, minimum
+            # legal send 10, so the ratio is >= 2.5 whatever the policy learns). There the
+            # metric measures the floor. Read req_ge_floor_share FIRST: it says how much of
+            # the foreign population survives the condition, and if it is small then
+            # overshoot_foreign is mostly floor arithmetic and only the _measurable variant
+            # is about behaviour.
+            req_ge_floor_share = float(
+                jnp.sum(rollout_metrics["foreign_req_ge_floor"])
+                / jnp.maximum(foreign_launches, 1.0)
+            )
+            overshoot_foreign_measurable = float(
+                jnp.sum(rollout_metrics["foreign_suff_meas_ships_sum"])
+                / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_meas_req_sum"]), 1.0)
+            )
 
-        # THE HONEST COMPANION to ship_action_alias_frac. That fraction is a ratio over
-        # the legal set, so deleting actions improves it mechanically. These are the
-        # COUNTS on the foreign population, where the analytic pre-repair baseline is
-        # exactly 3.0 legal by construction (the old mask had half_ok = all_ok =
-        # has_free and capture_ok = ~mine & has_free, so every foreign decision in the
-        # probe had all three legal). If the legal count fell toward 1 the head got
-        # less aliased AND less expressive; mean_distinct_sizes_foreign against
-        # ..._old is the paired test of which.
-        foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
-        mean_legal_ship_actions_foreign = float(
-            jnp.sum(rollout_metrics["foreign_legal_sum"])
-            / jnp.maximum(foreign_probe_count, 1.0)
-        )
-        mean_distinct_sizes_foreign = float(
-            jnp.sum(rollout_metrics["foreign_distinct_sum"])
-            / jnp.maximum(foreign_probe_count, 1.0)
-        )
+            # THE HONEST COMPANION to ship_action_alias_frac. That fraction is a ratio over
+            # the legal set, so deleting actions improves it mechanically. These are the
+            # COUNTS on the foreign population, where the analytic pre-repair baseline is
+            # exactly 3.0 legal by construction (the old mask had half_ok = all_ok =
+            # has_free and capture_ok = ~mine & has_free, so every foreign decision in the
+            # probe had all three legal). If the legal count fell toward 1 the head got
+            # less aliased AND less expressive; mean_distinct_sizes_foreign against
+            # ..._old is the paired test of which.
+            foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
+            mean_legal_ship_actions_foreign = float(
+                jnp.sum(rollout_metrics["foreign_legal_sum"])
+                / jnp.maximum(foreign_probe_count, 1.0)
+            )
+            mean_distinct_sizes_foreign = float(
+                jnp.sum(rollout_metrics["foreign_distinct_sum"])
+                / jnp.maximum(foreign_probe_count, 1.0)
+            )
 
-        wandb.log({
-            "total_loss": float(mean_info["total_loss"]),
-            "policy_loss": float(mean_info["policy_loss"]),
-            "value_loss": float(mean_info["value_loss"]),
-            "q_loss": float(mean_info["q_loss"]),
-            "entropy": float(mean_info["entropy"]),
-            "mean_reward": mean_reward,
-            "iteration_time_s": elapsed,
-            "ship_action_half_frac": float(ship_action_counts[0] / total_active),
-            "ship_action_all_frac": float(ship_action_counts[1] / total_active),
-            "ship_action_capture_frac": float(ship_action_counts[2] / total_active),
-            "ship_action_wait_frac": float(ship_action_counts[3] / total_active),
-            "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),  # summed over the whole rollout
-            "large_capture_succeeded": float(jnp.sum(rollout_metrics["large_succeeded"])),
-            "large_capture_success_rate": float(
-                jnp.sum(rollout_metrics["large_succeeded"]) / jnp.maximum(jnp.sum(rollout_metrics["large_attempted"]), 1.0)
-            ),
-            "early_win_rate": early_win_rate,
-            "elim_earliness": elim_earliness,
-            "double_target_frac": double_target_frac,
-            "same_window_double_frac": same_window_double_frac,
-            "same_target_double_frac": same_target_double_frac,
-            "bucket_leakage_frac": bucket_leakage_frac,
-            "bucket_leakage_share": bucket_leakage_share,
-            "cross_step_double_frac": cross_step_double_frac,
-            "mean_fleet_size": mean_fleet_size,
-            "mean_distinct_sizes": mean_distinct_sizes,
-            "mean_legal_ship_actions": mean_legal_ship_actions,
-            "ship_action_alias_frac": ship_action_alias_frac,
-            "ship_action_alias_frac_foreign": ship_action_alias_frac_foreign,
-            "capture_share_foreign": capture_share_foreign,
-            "capture_share_foreign_gap_ge_floor": capture_share_foreign_gap_ge_floor,
-            "capture_share_foreign_capture_legal": capture_share_foreign_capture_legal,
-            "gap_ge_src_share_foreign_dec": gap_ge_src_share_foreign_dec,
-            "gap_ge_src_share_foreign": gap_ge_src_share_foreign,
-            "ships_over_required_foreign": ships_over_required_foreign,
-            "sufficient_share_foreign": sufficient_share_foreign,
-            "overshoot_foreign": overshoot_foreign,
-            "req_ge_floor_share": req_ge_floor_share,
-            "overshoot_foreign_measurable": overshoot_foreign_measurable,
-            "mean_legal_ship_actions_foreign": mean_legal_ship_actions_foreign,
-            "mean_distinct_sizes_foreign": mean_distinct_sizes_foreign,
-            # THE DENOMINATORS, logged because every ratio above is clamp-guarded with
-            # jnp.maximum(..., 1.0). The clamp keeps NaN out of W&B, but it also turns
-            # an empty population into a confident-looking 0.000 instead of an error --
-            # a zero-launch collapse would read as a perfect alias fraction. These make
-            # that visible: a ratio is only meaningful when its population is non-zero
-            # and large enough to matter.
-            "n_size_probe": float(jnp.sum(rollout_metrics["size_probe_count"])),
-            "n_foreign_probe": float(foreign_probe_count),
-            "n_foreign_launches": float(foreign_launches),
-            "n_foreign_suff_measurable": float(jnp.sum(rollout_metrics["foreign_suff_meas"])),
-            "n_foreign_capture_legal": float(foreign_capture_legal_pop),
-        }, step=iteration)
+            wandb.log({
+                "total_loss": float(mean_info["total_loss"]),
+                "policy_loss": float(mean_info["policy_loss"]),
+                "value_loss": float(mean_info["value_loss"]),
+                "q_loss": float(mean_info["q_loss"]),
+                "entropy": float(mean_info["entropy"]),
+                "mean_reward": mean_reward,
+                "iteration_time_s": elapsed,
+                "ship_action_half_frac": float(ship_action_counts[0] / total_active),
+                "ship_action_all_frac": float(ship_action_counts[1] / total_active),
+                "ship_action_capture_frac": float(ship_action_counts[2] / total_active),
+                "ship_action_wait_frac": float(ship_action_counts[3] / total_active),
+                "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),  # summed over the whole rollout
+                "large_capture_succeeded": float(jnp.sum(rollout_metrics["large_succeeded"])),
+                "large_capture_success_rate": float(
+                    jnp.sum(rollout_metrics["large_succeeded"]) / jnp.maximum(jnp.sum(rollout_metrics["large_attempted"]), 1.0)
+                ),
+                "early_win_rate": early_win_rate,
+                "elim_earliness": elim_earliness,
+                "double_target_frac": double_target_frac,
+                "same_window_double_frac": same_window_double_frac,
+                "same_target_double_frac": same_target_double_frac,
+                "bucket_leakage_frac": bucket_leakage_frac,
+                "bucket_leakage_share": bucket_leakage_share,
+                "cross_step_double_frac": cross_step_double_frac,
+                "mean_fleet_size": mean_fleet_size,
+                "mean_distinct_sizes": mean_distinct_sizes,
+                "mean_legal_ship_actions": mean_legal_ship_actions,
+                "ship_action_alias_frac": ship_action_alias_frac,
+                "ship_action_alias_frac_foreign": ship_action_alias_frac_foreign,
+                "capture_share_foreign": capture_share_foreign,
+                "capture_share_foreign_gap_ge_floor": capture_share_foreign_gap_ge_floor,
+                "capture_share_foreign_capture_legal": capture_share_foreign_capture_legal,
+                "gap_ge_src_share_foreign_dec": gap_ge_src_share_foreign_dec,
+                "gap_ge_src_share_foreign": gap_ge_src_share_foreign,
+                "ships_over_required_foreign": ships_over_required_foreign,
+                "sufficient_share_foreign": sufficient_share_foreign,
+                "overshoot_foreign": overshoot_foreign,
+                "req_ge_floor_share": req_ge_floor_share,
+                "overshoot_foreign_measurable": overshoot_foreign_measurable,
+                "mean_legal_ship_actions_foreign": mean_legal_ship_actions_foreign,
+                "mean_distinct_sizes_foreign": mean_distinct_sizes_foreign,
+                # THE DENOMINATORS, logged because every ratio above is clamp-guarded with
+                # jnp.maximum(..., 1.0). The clamp keeps NaN out of W&B, but it also turns
+                # an empty population into a confident-looking 0.000 instead of an error --
+                # a zero-launch collapse would read as a perfect alias fraction. These make
+                # that visible: a ratio is only meaningful when its population is non-zero
+                # and large enough to matter.
+                "n_size_probe": float(jnp.sum(rollout_metrics["size_probe_count"])),
+                "n_foreign_probe": float(foreign_probe_count),
+                "n_foreign_launches": float(foreign_launches),
+                "n_foreign_suff_measurable": float(jnp.sum(rollout_metrics["foreign_suff_meas"])),
+                "n_foreign_capture_legal": float(foreign_capture_legal_pop),
+            }, step=iteration)
 
-        print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "
-              f"mean_reward={mean_reward:.4f}  time={elapsed:.2f}s")
+            print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "
+                  f"mean_reward={mean_reward:.4f}  time={elapsed:.2f}s")
 
-        if (iteration + 1) % CHECKPOINT_EVERY == 0 or iteration == NUM_ITERATIONS - 1:
-            save_checkpoint(params, opt_state, iteration)
+            if (iteration + 1) % CHECKPOINT_EVERY == 0 or iteration == NUM_ITERATIONS - 1:
+                save_checkpoint(params, opt_state, iteration)
+                last_saved = iteration
 
-    wandb.finish()
+            # Recorded at the END of the body: an iteration only counts as complete
+            # once its params have been rebound and its metrics logged.
+            last_completed = iteration
+
+    except KeyboardInterrupt:
+        print(f"\n[interrupted at iteration {last_completed + 1}]")
+        _rescue_save(params, opt_state, last_completed, last_saved)
+        raise
+    except BaseException:
+        print(f"\n[crashed during iteration {last_completed + 1}]")
+        _rescue_save(params, opt_state, last_completed, last_saved)
+        exit_code = 1
+        raise
+    finally:
+        # Runs on every path, so an online run is always closed out and an
+        # offline run is always finalized and syncable.
+        wandb.finish(exit_code=exit_code)
+
     print("Training complete.")
 
 
