@@ -173,7 +173,28 @@ def compute_terminal_bonus(state, player_id, num_agents, eliminated) -> jnp.ndar
     return jnp.where(eliminated, elim_bonus, timeout_bonus)
 
 
-def compute_player_reward(prev_state, new_state, player_id, num_agents, terminated, eliminated):
+def compute_reward_terms(prev_state, new_state, player_id, num_agents, terminated, eliminated):
+    """
+    The reward BROKEN DOWN into its additive contributions, each already multiplied by
+    its coefficient and therefore in REWARD UNITS -- directly comparable with each
+    other and summing EXACTLY to the total reward.
+
+    This exists so the shaping terms can be logged individually. Coefficient tuning is
+    otherwise blind: mean_reward alone cannot say whether PRODUCTION_COEF is doing
+    anything, whether STEP_PENALTY is drowning the shaping, or whether one term
+    contributes 90% of the signal while the other five are rounding error. Logging the
+    raw DELTAS would not answer that either -- a delta of 3.0 at coef 0.01 and a delta
+    of 0.05 at coef 2.0 look nothing alike as numbers and identical as reward. The
+    contribution is the only form in which the six are commensurable.
+
+    Returned as a dict rather than a tuple so adding a term cannot silently shift an
+    unpacking, and so the keys double as the W&B series names.
+
+    THIS IS NOW THE SINGLE DEFINITION OF THE REWARD: compute_player_reward is the sum
+    of these values. A logged decomposition therefore cannot drift from the reward
+    actually used, which is the failure mode that makes per-term panels worse than no
+    panels at all.
+    """
     ship_delta = compute_ship_value(new_state, player_id) - compute_ship_value(prev_state, player_id)
     idle_prod = compute_idle_production(prev_state, new_state, player_id)
     ship_events = ship_delta - idle_prod  # combat / captures / obstacles only
@@ -183,29 +204,69 @@ def compute_player_reward(prev_state, new_state, player_id, num_agents, terminat
     captured_from_enemy = compute_planets_captured_from_enemy(prev_state, new_state, player_id, num_agents)
     capture_value_bonus = compute_capture_value_bonus(prev_state, new_state, player_id)
 
-    shaping = (
-        SHIP_VALUE_COEF * (ship_events / SHIP_VALUE_NORM)
-        + PLANET_COUNT_COEF * planet_delta
-        + PRODUCTION_COEF * prod_delta
-        + DENIAL_COEF * captured_from_enemy
-        + CAPTURE_VALUE_COEF * capture_value_bonus
-        - STEP_PENALTY
-    )
-
     terminal_bonus = jnp.where(
         terminated,
         compute_terminal_bonus(new_state, player_id, num_agents, eliminated),
         0.0,
     )
-    return shaping + terminal_bonus
+
+    return {
+        "r_ship_events": SHIP_VALUE_COEF * (ship_events / SHIP_VALUE_NORM),
+        "r_planet_count": PLANET_COUNT_COEF * planet_delta,
+        "r_production": PRODUCTION_COEF * prod_delta,
+        "r_denial": DENIAL_COEF * captured_from_enemy,
+        "r_capture_value": CAPTURE_VALUE_COEF * capture_value_bonus,
+        # Constant, but kept IN the dict (broadcast to the others' shape) rather than
+        # subtracted outside it, so the terms sum to the reward with nothing left over.
+        # A decomposition that does not close cannot be audited.
+        "r_step_penalty": -STEP_PENALTY * jnp.ones_like(planet_delta),
+        # Not one of the six shaping terms, but logged beside them because it is the
+        # REST of the reward: a shaping magnitude is only interpretable against the
+        # size of the outcome signal it is supposed to be shaping toward.
+        "r_terminal": terminal_bonus,
+    }
+
+
+# Deterministic summation order. Float addition is not associative, so fixing the order
+# here (instead of iterating dict insertion order) keeps the reward bit-reproducible if
+# the dict is ever reordered, and keeps compute_player_reward and
+# compute_all_player_rewards summing identically.
+REWARD_TERM_KEYS = (
+    "r_ship_events", "r_planet_count", "r_production", "r_denial",
+    "r_capture_value", "r_step_penalty", "r_terminal",
+)
+
+
+def compute_player_reward(prev_state, new_state, player_id, num_agents, terminated, eliminated):
+    terms = compute_reward_terms(
+        prev_state, new_state, player_id, num_agents, terminated, eliminated
+    )
+    total = terms[REWARD_TERM_KEYS[0]]
+    for k in REWARD_TERM_KEYS[1:]:
+        total = total + terms[k]
+    return total
 
 
 def compute_all_player_rewards(prev_state, new_state, num_agents, terminated, eliminated):
+    """Returns (rewards, terms):
+      rewards — (MAX_AGENTS,) float, zero on inactive slots (unchanged behaviour).
+      terms   — dict of (MAX_AGENTS,) float, EACH zeroed on inactive slots too, so a
+                caller can sum over the player axis without re-masking. Diagnostic
+                only; PPO consumes `rewards`.
+
+    Masking the terms before summing is equivalent to the previous mask-the-total form:
+    every term of an inactive slot is zeroed, so its sum is exactly 0.0.
+    """
     all_player_ids = jnp.arange(MAX_AGENTS)
-    rewards = jax.vmap(
-        lambda pid: compute_player_reward(
+    terms = jax.vmap(
+        lambda pid: compute_reward_terms(
             prev_state, new_state, pid, num_agents, terminated, eliminated
         )
     )(all_player_ids)
+
     is_active_player = all_player_ids < num_agents
-    return jnp.where(is_active_player, rewards, 0.0)
+    terms = {k: jnp.where(is_active_player, v, 0.0) for k, v in terms.items()}
+    rewards = terms[REWARD_TERM_KEYS[0]]
+    for k in REWARD_TERM_KEYS[1:]:
+        rewards = rewards + terms[k]
+    return rewards, terms

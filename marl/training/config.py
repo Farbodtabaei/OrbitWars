@@ -117,7 +117,9 @@ NUM_SHIP_ACTIONS = 4
 SHIP_VALUE_COEF = 1.0
 SHIP_VALUE_NORM = 50.0        # normalizes ship-count deltas to a reasonable RL reward scale
 PLANET_COUNT_COEF = 0.65 # was 0.5
-PRODUCTION_COEF = 0.2
+PRODUCTION_COEF = 0.5 # was 0.2 -- production growth is the compounding quantity, so
+                      # weight it closer to planet count; watch r_production against
+                      # r_planet_count in W&B, since a planet capture moves BOTH.
 
 STEP_PENALTY = 0.003           # small constant per-step cost, encourages decisive play
 DENIAL_COEF = 0.65 # was 0.5

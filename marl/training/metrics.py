@@ -14,7 +14,11 @@ Two signals here target the two design questions on the cooperation upgrade:
     per-planet credit are meant to suppress -> a hard metric to replace
     eyeballing replays. Co-arrival is reported both the way the ledger sees it
     (bucketed) and exactly, so the ledger's boundary blind spot is measured
-    rather than assumed small.
+    rather than assumed small. Co-arriving fleets are then split by JOINT
+    SUFFICIENCY into massing / overkill / jointly-insufficient, because
+    co-arrival alone cannot separate the cooperation this upgrade is FOR from
+    the piling it is against — only whether the group's ships were NECESSARY
+    can do that.
 
   * EARLY-WIN calibration (compute_termination_stats): whether EARLY_WIN_COEF
     is pulling wins earlier (games ending by ELIMINATION vs dragging to
@@ -29,7 +33,8 @@ from physics.physics_masking_jax import ARRIVAL_WINDOW_HALF
 
 
 def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
-                              can_launch, redundant_inbound):
+                              can_launch, redundant_inbound, ships_launched,
+                              chosen_required_gross):
     """
     sampled_target_idx: (MAX_AGENTS, MAX_PLANETS) int  — the target planet index
         each source planet chose (only meaningful where can_launch is True).
@@ -41,8 +46,15 @@ def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
     redundant_inbound:  (MAX_AGENTS, MAX_PLANETS) bool — launches whose target
         already had enough friendly ships inbound, from EARLIER steps, landing in
         the same arrival window to flip it without this fleet.
+    ships_launched:     (MAX_AGENTS, MAX_PLANETS) float — ships in that fleet.
+    chosen_required_gross: (MAX_AGENTS, MAX_PLANETS) float — ships that must LAND
+        to flip the chosen target, as the SOURCE computed it (garrison + growth over
+        its own ETA + enemy arrivals in its own window, +1). Per-source rather than
+        per-target on purpose: two sources at different ranges legitimately disagree,
+        and "was my fleet necessary given who else is landing with me" is a question
+        about the sender's own estimate.
 
-    Returns five scalars summed over ALL player slots:
+    Returns nine scalars summed over ALL player slots:
       same_target_extra — duplicate launches WITHIN this step at the same target,
                           REGARDLESS of arrival time: for each target a player
                           launches at with `c` fleets, that is `c - 1`. Computed
@@ -56,6 +68,32 @@ def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
                           and the headline term of double_target_frac.
       cross_step_extra  — launches redundant with fleets already in flight.
       total_launches    — total fleets launched (denominator).
+
+    ...plus the JOINT-SUFFICIENCY split of the co-arriving launches, which is what
+    turns same_window_exact from an ambiguous overlap score into a verdict. Co-arrival
+    alone does not distinguish the behaviour the upgrade is FOR (two planets massing
+    because neither can take the target alone) from the behaviour it is against
+    (piling onto a target one fleet already covers). The only thing that separates
+    them is whether the group's combined ships were NECESSARY, and the (P, P)
+    co-arrival mask above already has everything needed to ask:
+      co_arriving_launches — launches co-arriving with at least one sibling (c > 1).
+                          The denominator for the three below, which PARTITION it.
+      co_overkill        — a co-arriving sibling group ALREADY landing >= required_gross
+                          without this fleet, so this fleet was waste. Leave-one-out,
+                          the same predicate family as redundant_inbound (which is its
+                          across-step counterpart), so both count "was I necessary".
+      co_massing         — others insufficient but the group together >= required_gross:
+                          genuine cooperative massing. THE Phase-1/Phase-2 success
+                          criterion. Should rise while co_overkill falls; both rising
+                          together is just more launching, not more cooperation.
+      co_insufficient    — even the whole co-arriving group < required_gross: jointly
+                          hopeless, ships thrown into a target nobody can flip.
+
+    Unlike same_window_exact these are EXACT fleet counts (each launch lands in exactly
+    one of the three), because they are per-launch predicates rather than a
+    (1 - 1/c) share over a non-transitive relation. They are also the metrics to read
+    when same_window_exact rises: a rise concentrated in co_massing is the ledger and
+    COMA working, a rise in co_overkill is the failure the ledger is supposed to stop.
 
     Why the same-target count is split three ways. Counting only same-step
     duplicates (the original behaviour) badly under-reports real piling: the
@@ -88,7 +126,7 @@ def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
     double_target_frac = (same_window_exact + cross_step_extra) / total_launches.
     Dead player slots contribute nothing (can_launch row all-False -> c_i = 0).
     """
-    def per_player(targets, buckets, etas, launch, redundant):
+    def per_player(targets, buckets, etas, launch, redundant, ships, req_gross):
         # same_target[i,j] True iff planets i and j (of THIS player) both launched
         # at the same target. Diagonal is True for launching planets, so c_i (the
         # row sum) counts planet i itself -> c_i >= 1 for launchers, 0 otherwise.
@@ -103,14 +141,34 @@ def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
             return jnp.sum(jnp.where(launch & (c > 0.0), 1.0 - 1.0 / jnp.maximum(c, 1.0), 0.0))
 
         cross = jnp.sum((launch & redundant).astype(jnp.float32))
-        return (extra(same_target), extra(same_bucket), extra(co_arriving), cross,
-                jnp.sum(launch.astype(jnp.float32)))
 
-    extra_t, extra_b, extra_x, cross, total = jax.vmap(per_player)(
-        sampled_target_idx, sampled_bucket, sampled_eta, can_launch, redundant_inbound
+        # Joint sufficiency over the co-arriving group. co_arriving[i, j] already
+        # requires launch[j], so the matmul only ever sums real fleets; the diagonal
+        # is True for launchers, so group_ships INCLUDES planet i and `others` is the
+        # leave-one-out sum. Reuses the exact mask same_window_exact is built from, so
+        # the split is over precisely that population and not an approximation of it.
+        co_f = co_arriving.astype(jnp.float32)
+        group_ships = co_f @ ships
+        others_ships = group_ships - ships
+        grouped = launch & (jnp.sum(co_f, axis=1) > 1.0)
+        # Disjoint and exhaustive over `grouped`, evaluated in this order.
+        overkill = grouped & (others_ships >= req_gross)
+        massing = grouped & (~overkill) & (group_ships >= req_gross)
+        insufficient = grouped & (group_ships < req_gross)
+
+        f = lambda m: jnp.sum(m.astype(jnp.float32))
+        return (extra(same_target), extra(same_bucket), extra(co_arriving), cross,
+                jnp.sum(launch.astype(jnp.float32)),
+                f(grouped), f(overkill), f(massing), f(insufficient))
+
+    (extra_t, extra_b, extra_x, cross, total,
+     grouped, overkill, massing, insufficient) = jax.vmap(per_player)(
+        sampled_target_idx, sampled_bucket, sampled_eta, can_launch, redundant_inbound,
+        ships_launched, chosen_required_gross,
     )
     return (jnp.sum(extra_t), jnp.sum(extra_b), jnp.sum(extra_x),
-            jnp.sum(cross), jnp.sum(total))
+            jnp.sum(cross), jnp.sum(total),
+            jnp.sum(grouped), jnp.sum(overkill), jnp.sum(massing), jnp.sum(insufficient))
 
 
 def compute_termination_stats(terminated, elimination, step, episode_steps):

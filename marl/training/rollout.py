@@ -690,6 +690,13 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         can_launch=can_launch,
         redundant_inbound=redundant_inbound,
         ships_launched=ships_to_send,
+        # Ships that must LAND to flip the CHOSEN target, as this source computed it.
+        # Pairs with ships_launched to answer "was my fleet necessary given who else
+        # is co-arriving" — the joint-sufficiency split in training.metrics. Already
+        # computed above for redundant_inbound, so this costs one dict entry and no
+        # arithmetic; it is transient within a step (only Transition fields and the
+        # scalar step_metrics are stacked across the rollout scan), so no memory.
+        chosen_required_gross=chosen_required_gross,
         # Ship-action size degeneracy + the pre-repair baseline for requirement-
         # shaped sends, pre-reduced to scalars (see the probe_vec in the scan).
         size_probe_count=size_probe_count,

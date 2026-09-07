@@ -24,7 +24,9 @@ from training.config import MAX_AGENTS, MAX_PLANETS, NUM_FEATURES, MAX_VISIBLE_T
 from engine.orbit_wars_jax import init_game_state_jax, Configuration, step_game
 from models.policy_network import ActorCritic, TRUNK_HIDDEN
 from training.rollout import act_for_all_players
-from training.reward import compute_all_player_rewards, is_elimination_terminal
+from training.reward import (
+    compute_all_player_rewards, is_elimination_terminal, REWARD_TERM_KEYS,
+)
 from physics.forecast import run_discounted_forecast
 from training.mappo import Transition, compute_gae, ppo_update_step
 from training.metrics import compute_double_targeting, compute_termination_stats
@@ -203,8 +205,33 @@ def get_or_create_wandb_run_id(checkpoint_dir: str = CHECKPOINT_DIR):
 
 def _compute_capture_stats(state, raw_next_state, action_blocks, transition_data, num_agents):
     """
-    attempted / succeeded only — capture_attribution removed (was a biased,
-    team-level proxy feeding a since-removed loss term).
+    Three INDEPENDENT counters over large planets. Deliberately NOT a success rate.
+
+    large_attempted is an ACTION count, over decisions this step. The flip counters are
+    an OUTCOME count, over planets, resolving fleets launched many steps earlier. They
+    are different populations measured at different times, so their ratio is not a
+    conversion rate of any kind: with `attempted` drifting 450 -> 200 while the flips
+    hold at 20-40, a flat ratio is two unrelated counts happening to move together.
+    Read the counts; the old large_capture_success_rate was deleted for exactly this.
+
+    ATTRIBUTING A FLIP TO THE ACTION THAT CAUSED IT IS NOT POSSIBLE HERE. It would need
+    arrival provenance — which fleet landed, from which source, chosen under which ship
+    action — and step_game's `info` carries none: a flip is observable only as an owner
+    change on the planet array. Manufacturing an attribution by correlating this step's
+    CAPTURE decisions with this step's flips would be wrong by an ETA's worth of delay
+    (and the fleets that flip a planet were typically chosen under a DIFFERENT ship
+    action, since ALL now carries most of the mass). So the honest thing is separate
+    counters, named for what they count.
+
+    The previous `succeeded` also had two defects beyond the population mismatch:
+      * `was_not_active_player = prev_owner >= num_agents` combined with
+        `| (prev_owner == -1)` admitted only NEUTRAL and dead-slot planets at
+        num_agents == 2, so taking a large planet from the live opponent — the thing
+        the metric was named after — never incremented it.
+      * it counted ANY owner change, including LOSSES of our own large planets to the
+        opponent, which inflated a "success" counter with failures.
+    Both are fixed by requiring the NEW owner to be an active player and splitting the
+    PREVIOUS owner into neutral vs opponent.
     """
     target_ships_abs = jnp.take_along_axis(
         transition_data["candidate_features"][..., 6],
@@ -217,14 +244,20 @@ def _compute_capture_stats(state, raw_next_state, action_blocks, transition_data
     is_large = target_ships_est > LARGE_TARGET_SHIP_THRESHOLD
     attempted = jnp.sum(transition_data["is_active_agent"] & is_capture & is_large)
 
+    n = num_agents.astype(jnp.float32)
     prev_owner = state.planets[:, 1]
     new_owner = raw_next_state.planets[:, 1]
-    was_not_active_player = prev_owner >= num_agents.astype(jnp.float32)
     was_large = state.planets[:, 5] > LARGE_TARGET_SHIP_THRESHOLD
     ownership_changed = (new_owner != prev_owner) & raw_next_state.planet_mask
-    succeeded = jnp.sum((was_not_active_player | (prev_owner == -1)) & was_large & ownership_changed)
+    # GAINED by one of the players we are training (not merely "changed hands").
+    gained_by_active = (new_owner >= 0.0) & (new_owner < n)
+    conquered = ownership_changed & was_large & gained_by_active
+    # -0.5 rather than == -1: owner is a float column, so use the same threshold the
+    # rest of the pipeline uses for neutral.
+    flips_from_neutral = jnp.sum(conquered & (prev_owner < -0.5))
+    flips_from_opponent = jnp.sum(conquered & (prev_owner >= 0.0) & (prev_owner < n))
 
-    return attempted, succeeded
+    return attempted, flips_from_neutral, flips_from_opponent
 
 
 def step_one_env(model, params, state, rng):
@@ -239,7 +272,7 @@ def step_one_env(model, params, state, rng):
 
     raw_next_state, engine_rewards, engine_terminated, info = step_game(state, action_blocks, step_rng)
 
-    large_attempted, large_succeeded = _compute_capture_stats(
+    large_attempted, large_flips_neutral, large_flips_opponent = _compute_capture_stats(
         state, raw_next_state, action_blocks, transition_data, num_agents
     )
 
@@ -247,7 +280,7 @@ def step_one_env(model, params, state, rng):
     max_steps_reached = raw_next_state.step >= raw_next_state.episode_steps
     terminated = engine_terminated | elimination | max_steps_reached
 
-    rewards = compute_all_player_rewards(
+    rewards, reward_terms = compute_all_player_rewards(
         state, raw_next_state, num_agents, terminated, elimination
     )
 
@@ -274,22 +307,33 @@ def step_one_env(model, params, state, rng):
 
     # --- diagnostic metrics (do not feed PPO) ---
     (same_target_redundant, same_window_bucketed, same_window_exact,
-     cross_step_redundant, total_launches) = compute_double_targeting(
+     cross_step_redundant, total_launches,
+     co_arriving_launches, co_overkill, co_massing,
+     co_insufficient) = compute_double_targeting(
         transition_data["sampled_target_idx"], transition_data["sampled_bucket"],
         transition_data["sampled_eta"], transition_data["can_launch"],
-        transition_data["redundant_inbound"],
+        transition_data["redundant_inbound"], transition_data["ships_launched"],
+        transition_data["chosen_required_gross"],
     )
     terminated_f, elim_f, elim_frac_left = compute_termination_stats(
         terminated, elimination, raw_next_state.step, raw_next_state.episode_steps
     )
     step_metrics = {
         "large_attempted": large_attempted,
-        "large_succeeded": large_succeeded,
+        "large_flips_neutral": large_flips_neutral,
+        "large_flips_opponent": large_flips_opponent,
         "same_target_redundant": same_target_redundant,
         "same_window_bucketed": same_window_bucketed,
         "same_window_exact": same_window_exact,
         "cross_step_redundant": cross_step_redundant,
         "total_launches": total_launches,
+        # Joint-sufficiency split of the co-arriving launches: massing vs overkill vs
+        # jointly-hopeless. These three PARTITION co_arriving_launches exactly, and are
+        # what disambiguates a rise in same_window_exact.
+        "co_arriving_launches": co_arriving_launches,
+        "co_overkill": co_overkill,
+        "co_massing": co_massing,
+        "co_insufficient": co_insufficient,
         # Total ships committed to launches, so mean fleet size can be logged —
         # the direct readout on whether the size-1 trickle is gone.
         "ships_launched": jnp.sum(transition_data["ships_launched"]),
@@ -336,6 +380,11 @@ def step_one_env(model, params, state, rng):
         "elim_terminated": elim_f,
         "elim_frac_left": elim_frac_left,
     }
+    # REWARD DECOMPOSITION: each shaping term summed over player slots, in reward
+    # units (see training.reward.compute_reward_terms). Inactive slots are already
+    # zeroed there, so this is a plain sum. Seven extra float32 scalars per
+    # (step, env) -- the same shape the other step_metrics already carry.
+    step_metrics.update({k: jnp.sum(v) for k, v in reward_terms.items()})
 
     reset_state = reset_one_env(reset_rng)
     next_state = jax.tree_util.tree_map(
@@ -545,6 +594,32 @@ def train():
             )
             total_active = jnp.maximum(jnp.sum(ship_action_counts), 1)
 
+            # REWARD DECOMPOSITION, per player-slot-step so the six shaping terms plus
+            # r_terminal sum to EXACTLY mean_reward. That closure is the point: it makes
+            # the panels auditable, and it is why the denominator is every slot rather
+            # than every ACTIVE slot -- mean_reward averages over rollout.reward's full
+            # (steps, envs, MAX_AGENTS) extent, dead slots included. Both are therefore
+            # diluted by the same MAX_AGENTS / NUM_AGENTS_PER_GAME factor (2x at present),
+            # which cancels in every share and every cross-term comparison. Multiply by
+            # that factor for the per-active-agent magnitude.
+            #
+            # HOW TO USE THESE: read each term's magnitude against the others, not its
+            # sign. A term two orders of magnitude below the rest is not shaping
+            # anything, and its coefficient is free to raise; a term dominating
+            # r_terminal is shaping harder than the outcome it is a proxy for, which is
+            # how a proxy becomes the objective. r_step_penalty is constant by
+            # construction (-STEP_PENALTY) and is the natural yardstick.
+            _n_slots = float(rollout_metrics["r_terminal"].size * MAX_AGENTS)
+            reward_term_means = {
+                k: float(jnp.sum(rollout_metrics[k]) / _n_slots)
+                for k in REWARD_TERM_KEYS
+            }
+            # Closure check, logged rather than asserted: this is float32 summation over
+            # ~1e6 terms in two different orders, so it will not be exactly 0, but it
+            # should stay at rounding scale. A real drift means a reward term was added
+            # outside compute_reward_terms and the decomposition is lying.
+            reward_decomp_residual = mean_reward - sum(reward_term_means.values())
+
             # --- cooperation + early-win diagnostics (aggregated over the rollout) ---
             total_terminations = jnp.maximum(jnp.sum(rollout_metrics["terminated"]), 1.0)
             total_eliminations = jnp.sum(rollout_metrics["elim_terminated"])
@@ -603,6 +678,29 @@ def train():
             bucket_leakage_share = float(
                 (same_window_exact - same_window_bucketed) / same_window_exact
             ) if float(same_window_exact) > 0.0 else 0.0
+            # JOINT SUFFICIENCY — the verdict on same_window_double_frac. Co-arrival by
+            # itself is ambiguous: it is the failure mode the ledger exists to suppress
+            # AND the cooperation the whole upgrade is for, and the two are
+            # indistinguishable until you ask whether the group's ships were NECESSARY.
+            # These three partition the co-arriving launches exactly, so they always sum
+            # to 1.0 and there is no clamp hiding in the split.
+            #
+            # HOW TO READ A RISE IN same_window_double_frac: massing_share up and
+            # overkill_share down is the ledger and COMA working as designed — more
+            # fleets landing together because neither could take the target alone.
+            # overkill_share up is the failure. joint_insufficient_share up is a third
+            # thing entirely, neither cooperation nor overkill but wasted aggression: a
+            # whole co-arriving group still short of the requirement, i.e. the trickle
+            # problem reappearing at group scale.
+            #
+            # overkill_share is the WITHIN-step counterpart of cross_step_double_frac and
+            # uses the same leave-one-out predicate as redundant_inbound, so the two are
+            # directly comparable; together they cover both halves of piling.
+            co_arriving_launches = jnp.sum(rollout_metrics["co_arriving_launches"])
+            _cal = jnp.maximum(co_arriving_launches, 1.0)
+            massing_share = float(jnp.sum(rollout_metrics["co_massing"]) / _cal)
+            overkill_share = float(jnp.sum(rollout_metrics["co_overkill"]) / _cal)
+            joint_insufficient_share = float(jnp.sum(rollout_metrics["co_insufficient"]) / _cal)
             # mean_fleet_size: the direct readout on the size-1/2 trickle problem.
             mean_fleet_size = float(jnp.sum(rollout_metrics["ships_launched"]) / total_launches)
             # Ship-action SIZE DEGENERACY — now a REGRESSION GUARD. Distinct ship actions
@@ -746,16 +844,21 @@ def train():
                 "q_loss": float(mean_info["q_loss"]),
                 "entropy": float(mean_info["entropy"]),
                 "mean_reward": mean_reward,
+                **reward_term_means,
+                "reward_decomp_residual": reward_decomp_residual,
                 "iteration_time_s": elapsed,
                 "ship_action_half_frac": float(ship_action_counts[0] / total_active),
                 "ship_action_all_frac": float(ship_action_counts[1] / total_active),
                 "ship_action_capture_frac": float(ship_action_counts[2] / total_active),
                 "ship_action_wait_frac": float(ship_action_counts[3] / total_active),
-                "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),  # summed over the whole rollout
-                "large_capture_succeeded": float(jnp.sum(rollout_metrics["large_succeeded"])),
-                "large_capture_success_rate": float(
-                    jnp.sum(rollout_metrics["large_succeeded"]) / jnp.maximum(jnp.sum(rollout_metrics["large_attempted"]), 1.0)
-                ),
+                # Three INDEPENDENT counts, summed over the whole rollout. Do NOT form a
+                # ratio from them: the first is an action count over this step's decisions,
+                # the others are outcome counts over planets, resolving fleets launched many
+                # steps earlier. large_capture_success_rate was deleted for that reason (see
+                # _compute_capture_stats) -- it held ~0.10 while its denominator halved.
+                "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),
+                "large_flips_from_neutral": float(jnp.sum(rollout_metrics["large_flips_neutral"])),
+                "large_flips_from_opponent": float(jnp.sum(rollout_metrics["large_flips_opponent"])),
                 "early_win_rate": early_win_rate,
                 "elim_earliness": elim_earliness,
                 "double_target_frac": double_target_frac,
@@ -764,6 +867,9 @@ def train():
                 "bucket_leakage_frac": bucket_leakage_frac,
                 "bucket_leakage_share": bucket_leakage_share,
                 "cross_step_double_frac": cross_step_double_frac,
+                "massing_share": massing_share,
+                "overkill_share": overkill_share,
+                "joint_insufficient_share": joint_insufficient_share,
                 "mean_fleet_size": mean_fleet_size,
                 "mean_distinct_sizes": mean_distinct_sizes,
                 "mean_legal_ship_actions": mean_legal_ship_actions,
@@ -792,6 +898,7 @@ def train():
                 "n_foreign_launches": float(foreign_launches),
                 "n_foreign_suff_measurable": float(jnp.sum(rollout_metrics["foreign_suff_meas"])),
                 "n_foreign_capture_legal": float(foreign_capture_legal_pop),
+                "n_co_arriving_launches": float(co_arriving_launches),
             }, step=iteration)
 
             print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "
