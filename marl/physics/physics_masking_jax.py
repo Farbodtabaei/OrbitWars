@@ -7,6 +7,8 @@ no dict-based obs.
 import jax
 import jax.numpy as jnp
 
+from physics.lead_angle import point_to_segment_dist_sq
+
 MAX_PLANETS = 40
 MAX_FLEETS = 500
 MAX_COMETS = 4
@@ -131,9 +133,9 @@ batch_collision_check = jax.vmap(
 
 
 @jax.jit
-def _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded_fleets, global_obstacle_data):
-    """Unchanged from original — already fully JAX/jit/vmap compatible.
-    fleets columns: [id, owner, x, y, angle, from_planet_id, ships]."""
+def _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded_fleets,
+                             fleet_mask, global_obstacle_data):
+    """fleets columns: [id, owner, x, y, angle, from_planet_id, ships]."""
     tgt_id = tgt_data[0]
     tgt_x, tgt_y, tgt_radius = tgt_data[2], tgt_data[3], tgt_data[4]
 
@@ -142,10 +144,13 @@ def _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded
     tgt_orbital_radius = jnp.hypot(tgt_dx, tgt_dy)
     tgt_current_angle = jnp.arctan2(tgt_dy, tgt_dx)
 
-    future_steps = jnp.arange(1, HORIZON_STEPS + 1, dtype=jnp.float32)
-    planet_angles = tgt_current_angle + eff_angular_velocity * future_steps
-    tgt_hist_x = CENTER + tgt_orbital_radius * jnp.cos(planet_angles)
-    tgt_hist_y = CENTER + tgt_orbital_radius * jnp.sin(planet_angles)
+    # Step k of flight spans eval_times[k-1] -> eval_times[k], and the engine
+    # freezes the planet where it was when the step began (rotation runs AFTER
+    # movement), so column k-1 is the planet a fleet meets on step k.
+    eval_times = jnp.arange(HORIZON_STEPS + 1, dtype=jnp.float32)
+    planet_angles = tgt_current_angle + eff_angular_velocity * eval_times
+    tgt_all_x = CENTER + tgt_orbital_radius * jnp.cos(planet_angles)
+    tgt_all_y = CENTER + tgt_orbital_radius * jnp.sin(planet_angles)
 
     f_owners = padded_fleets[:, 1]
     f_xs = padded_fleets[:, 2]
@@ -155,20 +160,38 @@ def _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded
     f_ships = padded_fleets[:, 6]
 
     dist_to_target_now = jnp.hypot(tgt_x - f_xs, tgt_y - f_ys)
-    valid_mask = (f_ships > 0) & (f_src_ids != tgt_id) & (dist_to_target_now > tgt_radius)
+    # fleet_mask is not redundant: the engine retires a fleet by flipping its mask bit
+    # and leaves the row's ships/position untouched, so a dead slot still looks like a
+    # live fleet on its way somewhere. On seed 2 one such stale row put a phantom 21
+    # enemy ships on planet 14's timeline.
+    valid_mask = (fleet_mask & (f_ships > 0) & (f_src_ids != tgt_id)
+                  & (dist_to_target_now > tgt_radius))
 
     cos_ta = jnp.cos(f_angles)
     sin_ta = jnp.sin(f_angles)
     f_speeds = 1.0 + 5.0 * (jnp.log(jnp.maximum(f_ships, 1.0)) / jnp.log(1000.0)) ** 1.5
 
-    fleet_future_xs = f_xs[:, None] + cos_ta[:, None] * f_speeds[:, None] * future_steps[None, :]
-    fleet_future_ys = f_ys[:, None] + sin_ta[:, None] * f_speeds[:, None] * future_steps[None, :]
+    fleet_all_xs = f_xs[:, None] + cos_ta[:, None] * f_speeds[:, None] * eval_times[None, :]
+    fleet_all_ys = f_ys[:, None] + sin_ta[:, None] * f_speeds[:, None] * eval_times[None, :]
+    f_old_x, f_new_x = fleet_all_xs[:, :-1], fleet_all_xs[:, 1:]
+    f_old_y, f_new_y = fleet_all_ys[:, :-1], fleet_all_ys[:, 1:]
+    p_x, p_y = tgt_all_x[None, :-1], tgt_all_y[None, :-1]
+    p_next_x, p_next_y = tgt_all_x[None, 1:], tgt_all_y[None, 1:]
 
-    dx_matrix = tgt_hist_x[None, :] - fleet_future_xs
-    dy_matrix = tgt_hist_y[None, :] - fleet_future_ys
-    dist_to_planet_sq = dx_matrix ** 2 + dy_matrix ** 2
-
-    true_hit_mask = dist_to_planet_sq <= (tgt_radius + 0.1) ** 2
+    # Both of the engine's two removal tests, in its order: the fleet's whole step
+    # is swept against the frozen planet (move_fleets_and_detect_collisions), then a
+    # survivor is swept by the planet's own rotation (sweep_fleets_with_planets).
+    #
+    # A point sample at integer steps -- what this was -- misses a fleet that
+    # straddles the planet between two samples, and it dropped the arrival ENTIRELY
+    # rather than mistiming it: the engine capture test flew a neutral target that an
+    # enemy fleet took while the timeline said nothing was coming, so we sized
+    # against a neutral garrison and landed on a producing enemy planet.
+    r_sq = tgt_radius ** 2
+    true_hit_mask = (
+        (point_to_segment_dist_sq(p_x, p_y, f_old_x, f_old_y, f_new_x, f_new_y) < r_sq)
+        | (point_to_segment_dist_sq(f_new_x, f_new_y, p_x, p_y, p_next_x, p_next_y) < r_sq)
+    )
     hit_exists = jnp.any(true_hit_mask, axis=1)
     first_step_indices = jnp.argmax(true_hit_mask, axis=1)
     total_times = jnp.where(hit_exists & valid_mask, first_step_indices + 1.0, 0.0).astype(jnp.float32)
@@ -254,7 +277,8 @@ def predict_fleet_arrivals_for_target(state, tgt_data, self_player, global_obsta
     is_static_tgt = (orbit_r + tgt_data[4]) >= ROTATION_RADIUS_LIMIT
     eff_angular_velocity = jnp.where(is_static_tgt, 0.0, state.angular_velocity)
 
-    return _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded_fleets, global_obstacle_data)
+    return _fleet_arrivals_jax_core(tgt_data, self_player, eff_angular_velocity, padded_fleets,
+                                    state.fleet_mask, global_obstacle_data)
 
 
 def predict_all_fleet_arrival_timelines(state, self_player) -> tuple[jnp.ndarray, jnp.ndarray]:

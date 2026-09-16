@@ -11,41 +11,27 @@ from training.config import MIN_SOURCE_SHIPS
 
 CLIP_EPS = 0.2
 VALUE_COEF = 0.5
-Q_COEF = 0.5          # weight of the COMA Q-critic regression loss
 ENTROPY_COEF = 0.01
 GAE_LAMBDA = 0.95
 GAMMA = 0.99
-
-# Weight of the per-planet COMA counterfactual advantage RELATIVE to the shared
-# temporal (GAE) advantage. The two are each normalized to unit variance first,
-# so this is a genuine mixing ratio.
-#
-# Using the COMA advantage ALONE (the previous behaviour) meant the actor's
-# gradient contained no reward term at all: it was a difference between two
-# outputs of the same Q head, and that head regresses a whole-team 500-step
-# return whose variance dwarfs the per-slot differences it is being asked to
-# resolve. Normalizing that near-zero residual to unit variance then handed PPO
-# full-magnitude noise every minibatch. GAE carries the reward signal; COMA
-# refines credit across planets on top of it.
-COMA_LAMBDA = 0.3
 
 
 class Transition(NamedTuple):
     candidate_features: jnp.ndarray     # (MAX_PLANETS, MAX_VISIBLE_TARGETS, NUM_FEATURES)
     candidate_mask: jnp.ndarray          # (MAX_PLANETS, MAX_VISIBLE_TARGETS) bool
-    capture_legal_mask: jnp.ndarray       # (MAX_PLANETS, MAX_VISIBLE_TARGETS) bool
+    capture_sufficiency: jnp.ndarray       # (MAX_PLANETS, MAX_VISIBLE_TARGETS) bool
     target_mask: jnp.ndarray               # (MAX_PLANETS, MAX_VISIBLE_TARGETS) bool
     pooled_summary: jnp.ndarray             # (2*NUM_FEATURES,)
     sampled_cand_slot: jnp.ndarray           # (MAX_PLANETS,) int32
     ship_action: jnp.ndarray                  # (MAX_PLANETS,) int32
-    is_active_agent: jnp.ndarray               # (MAX_PLANETS,) bool
+    is_active_agent: jnp.ndarray               # (MAX_PLANETS,) bool — chose an action
+    is_agent_alive: jnp.ndarray                 # (MAX_PLANETS,) bool — owned at step start
     ship_action_mask: jnp.ndarray                # (MAX_PLANETS, NUM_SHIP_ACTIONS) bool
     old_log_prob: jnp.ndarray                    # (MAX_PLANETS,) float32
-    old_value: jnp.ndarray                         # () float32 — scalar team V (temporal credit)
-    old_coma_adv: jnp.ndarray                       # (MAX_PLANETS,) float32 — per-planet COMA advantage
-    sampled_tgt_is_mine: jnp.ndarray                 # (MAX_PLANETS,) bool
-    reward: jnp.ndarray                                # () float32
-    done: jnp.ndarray                                    # () bool
+    old_value: jnp.ndarray                         # (MAX_PLANETS,) float32 — per-planet V
+    sampled_tgt_is_mine: jnp.ndarray                # (MAX_PLANETS,) bool
+    reward: jnp.ndarray                               # (MAX_PLANETS,) float32 — attributed
+    done: jnp.ndarray                                   # () bool
 
 
 def _safe_entropy(logits: jnp.ndarray, axis=-1) -> jnp.ndarray:
@@ -56,89 +42,74 @@ def _safe_entropy(logits: jnp.ndarray, axis=-1) -> jnp.ndarray:
     return -jnp.sum(p * log_p, axis=axis)
 
 
-def compute_gae(rewards, values, dones, last_value, gamma: float = GAMMA, lam: float = GAE_LAMBDA):
+def compute_gae(rewards, values, alive_next, dones, last_value,
+                gamma: float = GAMMA, lam: float = GAE_LAMBDA):
+    """Per-planet GAE. Each source planet carries its OWN trace over its own
+    attributed reward stream, which is what makes the temporal credit per-agent:
+    a capture that lands 30 steps after the launch flows back to the planet that
+    launched, not to whoever happened to own something when it resolved.
+
+    rewards, values: (T, MAX_PLANETS)
+    alive_next: (T, MAX_PLANETS) bool — planet still ours at t+1
+    dones: (T,) bool — episode boundary
+    last_value: (MAX_PLANETS,) bootstrap V at the state after the window
+
+    A planet's trace terminates when the planet changes hands, exactly as an
+    episode's does on `done`: the reward booked for losing it is that trace's
+    final reward, with no bootstrap past it. Otherwise a lost planet's value
+    would be estimated from a future it no longer has.
+    """
+    cont = (1.0 - dones[:, None].astype(jnp.float32)) * alive_next.astype(jnp.float32)
+
     def scan_body(carry, x):
         next_value, next_advantage = carry
-        reward, value, done = x
-        not_done = 1.0 - done.astype(jnp.float32)
-        delta = reward + gamma * next_value * not_done - value
-        advantage = delta + gamma * lam * not_done * next_advantage
+        reward, value, c = x
+        delta = reward + gamma * next_value * c - value
+        advantage = delta + gamma * lam * c * next_advantage
         return (value, advantage), advantage
 
     _, advantages_rev = jax.lax.scan(
-        scan_body, (last_value, jnp.float32(0.0)),
-        (rewards[::-1], values[::-1], dones[::-1]),
+        scan_body, (last_value, jnp.zeros_like(last_value)),
+        (rewards[::-1], values[::-1], cont[::-1]),
     )
     advantages = advantages_rev[::-1]
     returns = advantages + values
     return advantages, returns
 
 
-def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes):
+def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes,
+                              capture_suffices=True):
     """(..., 4) bool over HALF/ALL/CAPTURE/WAIT.
 
-    send_sizes: (..., 3) float — the ships HALF/ALL/CAPTURE would ACTUALLY send
-    from this source at this target, in that order. Legality is decided from the
-    realized size, which is why the caller has to hand it over.
+    send_sizes: (..., 3) float — ships HALF/ALL/CAPTURE would each actually send,
+    from `compute_send_sizes`. Legality is decided from the realized size, which is
+    why the caller passes it in rather than this deciding and the caller resizing.
 
-    HALF and ALL are legal against ANY target, own or not. Restricting them to
-    own planets (the previous rule) left CAPTURE as the only way to attack, and
-    CAPTURE was gated on a single source out-shipping the target by itself — so
-    "three planets each throw their whole garrison at the enemy homeworld" was
-    not merely unlearned, it was outside the action space. Massing is the whole
-    point of multi-agent play, so it has to be expressible.
+    capture_suffices: (...) bool — does the CAPTURE size actually flip the target at
+    its OWN arrival time (`rollout.resolve_capture_size`)? Defaults True for callers
+    that have not solved it.
 
-    CAPTURE stays restricted to non-owned targets: it means "send exactly the
-    ships still missing to take this planet", which is meaningless for a planet
-    you already hold (use HALF/ALL to reinforce).
-
-    THE FLEET-SIZE FLOOR IS A LEGALITY CONDITION, NOT A ROUND-UP. An action whose
-    own size falls below MIN_SOURCE_SHIPS is illegal against a FOREIGN target, and
-    nothing is ever resized after the fact. The previous scheme let every action be
-    chosen and then rounded the result up to the floor, which collapsed distinct
-    actions onto one size: at src == 10 all three sent 10, and HALF/CAPTURE aliased
-    across the whole 10-20 band whenever the gap was under the floor — precisely the
-    modal attacking band. That is worse than dead head capacity. CAPTURE is the ONLY
-    requirement-aware ship action (HALF and ALL are garrison fractions that never
-    read `required`), so the round-up erased the one action able to answer the
-    ledger, making "send exactly what is needed" inexpressible at the modal
-    garrison. Deciding legality from the size instead is also strictly stronger as a
-    floor: rounding up MANUFACTURED 10-ship fleets out of 3-ship intentions, whereas
-    an illegal action simply is not taken.
-
-    Own-target transfers are exempt from the floor: consolidating ships onto a
-    staging base is not attrition food, so an own-target HALF at src=6 sends 3
-    rather than collapsing to 6.
-
-    A zero-ship send is illegal everywhere — it is a no-op that would otherwise
-    compete with WAIT for probability mass (own-target HALF at src <= 1, or CAPTURE
-    at an already-covered gap).
-
-    has_free_target=False means every reachable target already has enough sibling
-    ships committed to it this step, so piling on is pointless and only WAIT stays
-    legal. It no longer doubles as the trickle gate: a sub-floor source is now
-    stopped by the size condition above, which subsumes it and is more precise (it
-    also blocks a 7-ship HALF from a 15-ship source, which the gate allowed).
-
-    CAPTURE IS ALSO ILLEGAL WHEN ITS SIZE DUPLICATES AN ALREADY-LEGAL ACTION'S.
-    Stated as size-distinctness rather than as `gap >= src` on purpose, for the same
-    reason the floor became a size condition: one definition, expressed in the units
-    legality actually depends on, and it stays correct if `compute_send_sizes` ever
-    changes. The two formulations coincide for the dominant case —
-    min(gap, src) < src iff gap < src, exactly — but the distinctness form also kills
-    the other coincidence, `gap == floor(src/2)`, with the same rule and at no extra
-    cost. With three sized actions those are the only possible collisions: HALF and
-    ALL can never coincide, since floor(src/2) == src only at src == 0, which is not
-    usable.
-
-    Nothing expressible is lost. Where CAPTURE duplicates ALL the gap exceeds the
-    whole garrison, so ALL already IS the maximal contribution; where it duplicates
-    HALF, HALF sends the same ships. CAPTURE is the side dropped rather than the
-    garrison fraction because that keeps HALF/ALL semantics stable, and nothing
-    downstream reads `ship_action` except the size lookup, so the labels are free.
-    What IS removed is gradient mass spread over indistinguishable choices: the
-    entropy bonus was pushing toward uniform over duplicates and COMA was splitting
-    credit across actions with identical consequences.
+    The rules:
+      * HALF and ALL are legal against any target, own or foreign. Massing has to be
+        expressible, so attacking must not require out-shipping the target alone.
+      * CAPTURE is foreign-only: "send the ships still missing" is meaningless on a
+        planet you hold, where HALF/ALL reinforce instead.
+      * A foreign send must clear MIN_SOURCE_SHIPS on its own size. This is a
+        legality condition, never a round-up — a round-up collapses distinct actions
+        onto one size and manufactures 10-ship fleets out of 3-ship intentions.
+        Own-target transfers are exempt: consolidating is not attrition food.
+      * A zero-ship send is illegal everywhere; it would compete with WAIT.
+      * has_free_target=False means every reachable target already has enough
+        co-arriving sibling ships, so only WAIT stays legal.
+      * CAPTURE is illegal when it would not actually capture. Its contract is
+        "send exactly the ships still missing", so a size that bounces off the
+        target is a broken promise the head cannot learn around; HALF and ALL are
+        still there for massing.
+      * CAPTURE is illegal when its size equals an already-legal action's, which
+        happens at gap >= src (CAPTURE == ALL) and gap == floor(src/2)
+        (CAPTURE == HALF). Nothing is lost: the duplicate sends the same ships.
+        Stated over sizes rather than over gap/src so it stays correct if
+        `compute_send_sizes` changes. Enumerated in tests/capture_size_test.py.
 
     WAIT is unconditionally legal, so no row is ever fully masked.
     """
@@ -149,11 +120,8 @@ def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes):
     usable = size_ok & (send_sizes > 0.0)
     half_ok = has_free_target & usable[..., 0]
     all_ok = has_free_target & usable[..., 1]
-    # Compared only against actions that are THEMSELVES legal — a size shared with an
-    # illegal action is not a duplicate, because that action cannot be chosen. CAPTURE
-    # is last in the stack, so dropping it never removes the FIRST occurrence of a
-    # size: the distinct-size count is invariant under this rule by construction, and
-    # a drop in mean_distinct_sizes would mean a real option was caught.
+    # Compared only against actions that are THEMSELVES legal: a size shared with an
+    # illegal action is not a duplicate, since that action cannot be chosen.
     capture_size = send_sizes[..., 2]
     capture_distinct = (
         (~half_ok | (capture_size != send_sizes[..., 0]))
@@ -161,6 +129,7 @@ def compute_ship_action_mask(sampled_tgt_is_mine, has_free_target, send_sizes):
     )
     capture_ok = (
         (~sampled_tgt_is_mine) & has_free_target & usable[..., 2] & capture_distinct
+        & jnp.asarray(capture_suffices, dtype=jnp.bool_)
     )
     wait_ok = ones
     return jnp.stack([half_ok, all_ok, capture_ok, wait_ok], axis=-1)
@@ -174,7 +143,7 @@ def apply_ship_action_mask(ship_logits, ship_action_mask):
 
 def recompute_log_probs_and_value(model, params, t: Transition):
     raw_target_score, embeddings, new_value = model.apply(
-        params, t.candidate_features, t.candidate_mask, t.capture_legal_mask, t.pooled_summary,
+        params, t.candidate_features, t.candidate_mask, t.capture_sufficiency, t.pooled_summary,
         t.is_active_agent,
     )
 
@@ -192,15 +161,15 @@ def recompute_log_probs_and_value(model, params, t: Transition):
     ).squeeze(-1)
     target_entropy = -jnp.sum(jnp.exp(target_log_probs_all) * target_log_probs_all, axis=-1)
 
-    sampled_capture_legal = jnp.take_along_axis(
-        t.capture_legal_mask, t.sampled_cand_slot[..., None], axis=-1
+    sampled_capture_sufficiency = jnp.take_along_axis(
+        t.capture_sufficiency, t.sampled_cand_slot[..., None], axis=-1
     ).squeeze(-1)
     selected_embedding = jnp.take_along_axis(
         embeddings, t.sampled_cand_slot[..., None, None], axis=1
     ).squeeze(1)
 
     ship_logits = model.apply(
-        params, selected_embedding, sampled_capture_legal, method=model.ship_action_logits
+        params, selected_embedding, sampled_capture_sufficiency, method=model.ship_action_logits
     )
     # SAME mask as act_for_player — required for ratio / entropy to be on-policy.
     # Read straight off the Transition rather than recomputed: legality now depends
@@ -220,66 +189,57 @@ def recompute_log_probs_and_value(model, params, t: Transition):
     new_log_prob = jnp.where(t.is_active_agent, target_log_prob + ship_log_prob, 0.0)
     entropy = jnp.where(t.is_active_agent, target_entropy + ship_entropy, 0.0)
 
-    # COMA Q for the actually-taken target of each planet. Deterministic from
-    # stored tensors, so others_context reconstructs exactly as at act-time.
-    # This is regressed toward the team return (raw), giving the Q-critic a
-    # per-planet target while the counterfactual advantage was fixed at rollout.
-    coma_q = model.apply(
-        params, embeddings, t.pooled_summary, t.sampled_cand_slot, t.ship_action,
-        t.is_active_agent, method=model.coma_q,
-    )  # (MAX_PLANETS, MAX_VISIBLE_TARGETS)
-    q_chosen = jnp.take_along_axis(
-        coma_q, t.sampled_cand_slot[..., None], axis=-1
-    ).squeeze(-1)  # (MAX_PLANETS,)
-    return new_log_prob, new_value, entropy, q_chosen
+    return new_log_prob, new_value, entropy
 
 
 def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns: jnp.ndarray):
     """
     batch: Transition with leading axis (BATCH,) over flattened (env, player, step).
-    advantages: (BATCH, MAX_PLANETS) — per-planet BLENDED advantage, already
-      normalized and mixed by the caller (see blend_advantages): the shared
-      temporal GAE term plus COMA_LAMBDA times the per-planet counterfactual
-      term. NOT the COMA advantage alone.
-    returns: (BATCH,) — team return G_t (raw, NOT normalized). Both the scalar
-      team critic V and the per-planet COMA Q-head regress this same target.
+    advantages: (BATCH, MAX_PLANETS) — per-planet advantage from the per-planet
+      GAE, already normalized over active-planet entries by the caller.
+    returns: (BATCH, MAX_PLANETS) — per-planet return G_t^i (raw, NOT normalized),
+      the regression target for that planet's value head.
 
-    Objective = clipped per-planet policy loss + scalar V loss + COMA Q loss +
-    entropy bonus. No tactic-specific bonus term (avoids biasing strategy).
+    Objective = clipped per-planet policy loss + per-planet V loss + entropy bonus.
+    No tactic-specific bonus term (avoids biasing strategy).
     """
     def per_sample(t: Transition, adv, ret):
-        new_log_prob, new_value, entropy, q_chosen = recompute_log_probs_and_value(model, params, t)
+        new_log_prob, new_value, entropy = recompute_log_probs_and_value(model, params, t)
 
+        # Two different populations. The POLICY only applies to planets that chose
+        # an action; the CRITIC applies to every planet we owned at the step start,
+        # since an owned planet accrues reward (production, the clock, being lost)
+        # whether or not it had anything in vision to act on.
         active_f = t.is_active_agent.astype(jnp.float32)          # (MAX_PLANETS,)
+        alive_f = t.is_agent_alive.astype(jnp.float32)
         n_active = jnp.maximum(jnp.sum(active_f), 1.0)
+        n_alive = jnp.maximum(jnp.sum(alive_f), 1.0)
         # A whole player slot is "real" iff it controls at least one actionable
         # planet this step. Dead slots (players 2/3 in a 2-player game) have
         # is_active_agent all-False -> player_active is 0, so they contribute
         # nothing to any loss term and are excluded from the batch averaging.
         player_active = jnp.any(t.is_active_agent).astype(jnp.float32)
 
-        # Per-planet surrogate: each planet's ratio is weighted by ITS OWN COMA
-        # advantage `adv[i]` (not one shared scalar) -> per-planet credit.
+        # Per-planet surrogate: each planet's ratio is weighted by ITS OWN
+        # advantage, derived from ITS OWN attributed reward trace.
         ratio = jnp.exp(new_log_prob - t.old_log_prob)           # (MAX_PLANETS,)
         surr1 = ratio * adv                                       # adv: (MAX_PLANETS,)
         surr2 = jnp.clip(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv
         policy_loss = -jnp.sum(jnp.minimum(surr1, surr2) * active_f) / n_active
 
-        # Scalar team-value regression (temporal credit). Raw `ret`, no clip,
-        # masked by player_active so the critic never fits phantom players.
-        value_loss = 0.5 * jnp.square(new_value - ret) * player_active
-
-        # COMA Q-critic regression: each active planet's taken-action Q -> the
-        # same raw team return. Masked/averaged over active planets only.
-        q_loss = 0.5 * jnp.sum(jnp.square(q_chosen - ret) * active_f) / n_active
+        # Per-planet value regression. Raw `ret`, no clip, masked so the critic
+        # never fits a planet we did not own (or a phantom player).
+        value_loss = (
+            0.5 * jnp.sum(jnp.square(new_value - ret) * alive_f) / n_alive
+        ) * player_active
 
         entropy_bonus = jnp.sum(entropy * active_f) / n_active
 
-        total = (policy_loss + VALUE_COEF * value_loss + Q_COEF * q_loss
+        total = (policy_loss + VALUE_COEF * value_loss
                  - ENTROPY_COEF * entropy_bonus)
-        return total, (policy_loss, value_loss, q_loss, entropy_bonus, player_active)
+        return total, (policy_loss, value_loss, entropy_bonus, player_active)
 
-    losses, (p_losses, v_losses, q_losses, ents, actives) = jax.vmap(per_sample)(
+    losses, (p_losses, v_losses, ents, actives) = jax.vmap(per_sample)(
         batch, advantages, returns
     )
 
@@ -294,34 +254,9 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
         "total_loss": total_loss,
         "policy_loss": jnp.sum(p_losses * actives) / n_active_samples,
         "value_loss": jnp.sum(v_losses * actives) / n_active_samples,
-        "q_loss": jnp.sum(q_losses * actives) / n_active_samples,
         "entropy": jnp.sum(ents * actives) / n_active_samples,
     }
     return total_loss, info
-
-
-def blend_advantages(team_advantages: jnp.ndarray, coma_advantages: jnp.ndarray,
-                      mask: jnp.ndarray, lam: float = COMA_LAMBDA) -> jnp.ndarray:
-    """Combine the shared temporal (GAE) advantage with the per-planet COMA
-    counterfactual advantage into the per-planet advantage PPO actually uses.
-
-    team_advantages: (BATCH,)              — scalar GAE advantage per sample
-    coma_advantages: (BATCH, MAX_PLANETS)  — per-planet counterfactual advantage
-    mask:            (BATCH, MAX_PLANETS)  — is_active_agent
-
-    Each term is standardized over ACTIVE PLANET entries FIRST, then mixed. That
-    ordering is what makes `lam` a meaningful ratio: blending raw values instead
-    would let whichever term happens to have the larger scale silently dominate.
-
-    The GAE term is broadcast across planets, so every planet of a player shares
-    the same reward-derived temporal signal — this is the term that tells the
-    actor that captures, eliminations and the early-win bonus exist at all. COMA
-    then differentiates planets on top of it.
-    """
-    team_per_planet = jnp.broadcast_to(team_advantages[:, None], coma_advantages.shape)
-    team_n = normalize_advantages_masked(team_per_planet, mask)
-    coma_n = normalize_advantages_masked(coma_advantages, mask)
-    return team_n + lam * coma_n
 
 
 def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
@@ -332,12 +267,12 @@ def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
     entries get normalized too but never contribute to any loss term (see
     ppo_loss's active_f mask).
 
-    Called by blend_advantages on BOTH the broadcast team GAE term and the COMA
-    term, separately, before mixing — that is what makes COMA_LAMBDA a genuine
-    ratio rather than a hostage to whichever term has the larger raw scale.
+    Standardizing over the planet axis TOGETHER with the batch axis is deliberate:
+    it preserves the relative ordering of a player's planets within a step, which
+    is the credit signal, while removing only the global scale.
 
-    NOTE: returns are deliberately NOT normalized — V and the COMA Q-head both
-    regress raw returns to stay scale-coherent with raw GAE / raw rewards."""
+    NOTE: returns are deliberately NOT normalized — the value head regresses raw
+    returns to stay scale-coherent with raw GAE / raw rewards."""
     mask_f = mask.astype(jnp.float32)
     n = jnp.maximum(jnp.sum(mask_f), 1.0)
     mean = jnp.sum(advantages * mask_f) / n
@@ -346,12 +281,9 @@ def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
 
 
 def ppo_update_step(model, params, opt_state, optimizer, batch: Transition,
-                     team_advantages: jnp.ndarray, coma_advantages: jnp.ndarray,
-                     returns: jnp.ndarray):
-    # team_advantages: (BATCH,) scalar GAE; coma_advantages: (BATCH, MAX_PLANETS).
-    # Blended and normalized once, active-planet-masked, into the per-planet
-    # advantage the clipped surrogate consumes.
-    advantages = blend_advantages(team_advantages, coma_advantages, batch.is_active_agent)
+                     advantages: jnp.ndarray, returns: jnp.ndarray):
+    # advantages, returns: (BATCH, MAX_PLANETS), from the per-planet GAE.
+    advantages = normalize_advantages_masked(advantages, batch.is_active_agent)
     grad_fn = jax.value_and_grad(ppo_loss, argnums=1, has_aux=True)
     (loss, info), grads = grad_fn(model, params, batch, advantages, returns)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)

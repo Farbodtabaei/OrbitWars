@@ -1,0 +1,1074 @@
+%% ===================================================================
+%% Aliased Actions and Amplified Residuals
+%% Draft for AAMAS (full paper track). ACM sigconf / acmart.
+%%
+%% BUILD: see README.md in this directory.
+%%
+%% HONESTY MARKERS. Every number in this draft is either (a) measured and
+%% traceable to a source file or a logged W&B series, or (b) wrapped in
+%% \needsrun{} and NOT yet measured. Do not submit with any \needsrun{}
+%% remaining. \draftnote{} marks prose decisions for the authors.
+%% ===================================================================
+\documentclass[sigconf, nonacm]{acmart}
+
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+
+% --- draft-only markers; delete both before submission -------------
+\newcommand{\needsrun}[1]{\textcolor{red}{\textbf{[NEEDS RUN:} #1\textbf{]}}}
+\newcommand{\draftnote}[1]{\textcolor{blue}{\small[\emph{note:} #1]}}
+% ------------------------------------------------------------------
+
+\newcommand{\halfa}{\textsc{Half}}
+\newcommand{\alla}{\textsc{All}}
+\newcommand{\capa}{\textsc{Capture}}
+\newcommand{\waita}{\textsc{Wait}}
+
+\begin{document}
+
+\title{Aliased Actions and Amplified Residuals: Three Silent Degeneracies
+in Cooperative Multi-Agent Credit Assignment}
+
+\author{Farbod Tabaei}
+\affiliation{%
+  \institution{\needsrun{affiliation}}
+  \country{}
+}
+\email{}
+
+\begin{abstract}
+When parameter-shared agents on a team fail to coordinate, the standard
+diagnosis is a credit-assignment failure and the standard remedy is a stronger
+credit-assignment algorithm: a counterfactual baseline, a mixing network, an
+attention critic. We report a case study in a real-time strategy domain where
+that diagnosis was wrong three times over. In each case a \emph{degeneracy}
+elsewhere in the learning system had already destroyed the information that
+credit assignment was supposed to distribute, so no credit-assignment method
+could have recovered it.
+
+The three degeneracies are: (i) a \emph{bounded-logit confidence ceiling}, in
+which a policy head parameterised as the expectation of a bounded categorical
+caps the top action's probability at $e^{b}/(e^{b}+|A|-1)$ --- $0.45$ in our
+setting --- pinning the policy near uniform no matter how accurate the
+advantages become; (ii) \emph{action aliasing}, in which semantically distinct
+discrete actions map onto identical environment consequences, so that entropy
+regularisation allocates probability by alias multiplicity rather than by value
+and the COMA counterfactual baseline averages over consequence-identical
+actions, collapsing the advantage toward zero; and (iii) \emph{counterfactual
+residual amplification}, in which the COMA advantage --- a difference between
+two outputs of one $Q$ head that regresses a long-horizon team return --- is
+dominated by that head's approximation error, which per-batch advantage
+normalisation then rescales to unit variance and feeds to the actor as
+full-magnitude noise.
+
+None of the three is visible in reward, loss, or entropy curves. Each required
+a purpose-built diagnostic to detect and a structural, not algorithmic, repair.
+We contribute those diagnostics, the repairs, and a credit architecture ---
+team-level temporal credit factorised against within-timestep spatial credit
+--- that remains well-defined when the agent population is \emph{transient},
+i.e.\ when agents are created and destroyed by the environment mid-episode.
+We measure the action-aliasing rate falling from $0.765$ to $0.000$ on
+attacking decisions while the number of \emph{consequence-distinct} options
+rises, and we prove the de-aliasing rule correct by exhaustive enumeration of
+its input domain rather than by aggregate rollout statistics.
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+<concept><concept_id>10010147.10010178.10010199</concept_id>
+<concept_desc>Computing methodologies~Multi-agent systems</concept_desc>
+<concept_significance>500</concept_significance></concept>
+<concept><concept_id>10010147.10010178.10010219.10010221</concept_id>
+<concept_desc>Computing methodologies~Multi-agent reinforcement learning</concept_desc>
+<concept_significance>500</concept_significance></concept>
+</ccs2012>
+\end{CCSXML}
+\ccsdesc[500]{Computing methodologies~Multi-agent reinforcement learning}
+
+\keywords{Multi-agent reinforcement learning; credit assignment; COMA;
+action spaces; diagnostics; real-time strategy}
+
+\maketitle
+
+% ===================================================================
+\section{Introduction}
+% ===================================================================
+
+Cooperative multi-agent reinforcement learning (MARL) has converged on a
+recognisable response to the observation ``our agents do not coordinate.''
+The response is to strengthen credit assignment. Value decomposition
+\cite{sunehag2017vdn,rashid2018qmix} distributes a team return across agents;
+counterfactual policy gradients \cite{foerster2018coma} give each agent an
+advantage measured against a baseline that marginalises out its own action;
+attention critics \cite{iqbal2019maac} let the credit signal depend on which
+teammates mattered. Each is a real advance, and each presumes something that is
+easy to overlook: that the per-agent decision problem is \emph{expressive
+enough to carry the credit} once it arrives.
+
+This paper is a case study in what happens when that presumption fails. We
+trained a parameter-shared MARL policy for a real-time strategy game in which
+one player controls many planets and \emph{each planet is an independent
+decision-maker}. The agents did not coordinate. Over the course of debugging we
+implemented the standard remedies --- inter-agent self-attention on the actor
+side, COMA counterfactual credit on the critic side --- and the agents still
+did not coordinate. Three times, the cause turned out to be a degeneracy that
+had nothing to do with the credit-assignment algorithm, and that had silently
+removed the information credit assignment was meant to distribute.
+
+We call these degeneracies \emph{silent} because of a shared property that we
+think is the paper's most transferable observation: \textbf{none of them
+perturbs the curves practitioners routinely monitor.} Episode return rose.
+Policy loss fell and stayed flat. Entropy decayed smoothly from its initial
+value and settled. Value loss grew, but no faster than the return scale it
+regresses. A reader of those four curves would have concluded the run was
+healthy, and would have attributed the remaining coordination failure to
+insufficient training or to the difficulty of the domain. Each degeneracy was
+found only by building an instrument specifically able to see it.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\item We identify and formalise three degeneracies in cooperative MARL
+  training systems: the \textbf{bounded-logit confidence ceiling}
+  (\S\ref{sec:ceiling}), \textbf{action aliasing} (\S\ref{sec:aliasing}), and
+  \textbf{counterfactual residual amplification} (\S\ref{sec:amplification}).
+  For each we give the mechanism, an analytic characterisation of the harm, and
+  a structural repair.
+\item We show that action aliasing degrades entropy regularisation and
+  counterfactual credit \emph{in different directions}: entropy
+  regularisation is actively biased by alias multiplicity, while the COMA
+  advantage is attenuated toward zero. This makes aliasing worse than merely
+  wasted head capacity (\S\ref{sec:aliasing}).
+\item We propose \textbf{temporal--spatial credit factorisation}: team-level
+  temporal credit (a scalar centralised critic with GAE on the team return)
+  composed with within-timestep per-agent spatial credit (COMA). We show this
+  is what makes counterfactual credit well-defined for a \textbf{transient
+  agent population}, where the set of agents changes between consecutive
+  timesteps and bootstrapping a per-agent $Q$ across a step boundary is
+  ill-posed (\S\ref{sec:factorization}).
+\item We contribute a \textbf{de-aliasing rule} --- an action is legal only if
+  its realised consequence differs from that of every already-legal action ---
+  and verify it by \textbf{exhaustive enumeration over its input domain}
+  ($7442$ points), including a check that no expressible consequence is lost,
+  rather than by aggregate statistics over rollouts (\S\ref{sec:dealias}).
+\item We contribute a set of \textbf{diagnostic instruments} for silent
+  degeneracies, together with the measurement discipline that makes them
+  trustworthy: denominator accounting, conditioned ratios that defeat
+  availability artifacts, derived chance baselines that separate mechanism
+  artifacts from learned behaviour, and negative controls against vacuity
+  (\S\ref{sec:diagnostics}). We also report two instruments of our own that
+  were mis-specified, and how the discipline caught them.
+\end{enumerate}
+
+We regard the negative framing as the contribution rather than an apology for
+one. The MARL literature has a well-developed single-agent counterpart in the
+line of work showing that implementation-level details dominate algorithmic
+ones \cite{engstrom2020implementation,andrychowicz2021whatmatters}. That line
+has no clear multi-agent successor, and the multi-agent setting adds failure
+modes --- aliasing interacting with counterfactual baselines, transient agent
+populations, sibling-dependent action masks --- that have no single-agent
+analogue.
+
+% ===================================================================
+\section{Related Work}
+% ===================================================================
+
+\paragraph{Credit assignment in cooperative MARL.}
+The difference-rewards idea \cite{wolpert2002optimal,agogino2004unifying}
+underlies most modern credit assignment: an agent should be evaluated by the
+difference its action made. COMA \cite{foerster2018coma} realises this with a
+centralised critic emitting $Q$ over one agent's action set, marginalising that
+agent's own policy to form a baseline. Value-decomposition methods
+\cite{sunehag2017vdn,rashid2018qmix} instead factorise a joint action-value
+under monotonicity constraints. MAPPO \cite{yu2022mappo} shows that PPO
+\cite{schulman2017ppo} with a centralised critic and parameter sharing is a
+strong baseline, which is the configuration we start from. Attention critics
+\cite{iqbal2019maac} and graph-based policies condition credit on teammate
+identity. Our contribution is orthogonal to all of these: we do not propose a
+better credit-assignment rule, we characterise conditions under which any of
+them receives no signal to work with.
+
+\paragraph{Action spaces.}
+Invalid-action masking is standard practice in large discrete action spaces and
+its gradient behaviour has been analysed directly \cite{huang2022masking};
+action-space shaping is known empirically to change learnability
+substantially \cite{kanervisto2020actionspace}. Both literatures are concerned
+with actions that are \emph{unavailable} or \emph{differently
+parameterised}. Action aliasing is a distinct pathology: the actions are all
+available, all distinct in the policy's output layer, and identical in their
+effect on the environment. To our knowledge the interaction between aliasing
+and a counterfactual baseline --- which is where aliasing does its worst damage
+in a multi-agent system --- has not been described.
+
+\paragraph{Entropy regularisation.}
+Entropy bonuses are near-universal in on-policy deep RL
+\cite{mnih2016a3c,schulman2017ppo} and are the object of study in maximum-entropy
+RL \cite{haarnoja2018sac}. The standard justification assumes actions are
+distinguishable; \S\ref{sec:aliasing} shows what the bonus does when they are
+not, which is to impose a prior over \emph{consequences} proportional to alias
+multiplicity.
+
+\paragraph{Parameter sharing and agent populations.}
+Parameter sharing across homogeneous agents is standard
+\cite{gupta2017cooperative} and is what makes our per-planet decomposition
+tractable. Most benchmarks, including SMAC \cite{samvelyan2019smac}, hold the
+agent \emph{set} fixed for an episode even as agents die --- dead agents are
+padded and masked. Our setting is different in kind: agents are
+\emph{created} by the environment mid-episode when a planet is captured, so
+neither the count nor the identity of agents is stable. Open ad hoc teamwork
+\cite{rahman2021openadhoc} studies varying teammate populations from a single
+agent's perspective; we need the complementary thing, a credit architecture for
+a controller whose own agent set is transient. \S\ref{sec:factorization} argues
+this is best handled by refusing to let per-agent credit cross a timestep
+boundary at all.
+
+\paragraph{Real-time strategy domains.}
+Large RTS systems \cite{vinyals2019alphastar,berner2019dota} demonstrate that
+these domains are learnable at scale but, being engineering-heavy and
+compute-heavy, report little about which structural choices were load-bearing.
+Our domain is small enough to instrument exhaustively and large enough to
+exhibit genuine multi-agent coordination structure.
+
+% ===================================================================
+\section{Problem Setting}
+\label{sec:setting}
+% ===================================================================
+
+\subsection{Domain}
+
+\emph{OrbitWars} is a two- or four-player real-time strategy game on a
+$100 \times 100$ board with a central sun. Planets follow circular orbits
+around the sun; a planet has an owner, a ship garrison, and a production rate
+that adds ships each step. A player acts by launching a \emph{fleet} of ships
+from an owned planet toward a target planet. Fleets travel at finite speed and
+must be aimed with a \emph{lead angle} at where a moving target will be, may be
+destroyed by the sun or by transiting comets, and take many steps to arrive.
+Arriving ships either reinforce a friendly planet or fight: the target flips
+ownership if the arriving force exceeds the garrison at the moment of arrival.
+An episode is $500$ steps and ends by elimination (one player holds every
+planet) or at the step limit. Constants are as in
+\texttt{training/config.py}: $\text{\texttt{MAX\_PLANETS}} = 40$,
+$\text{\texttt{MAX\_VISIBLE\_TARGETS}} = 10$,
+$\text{\texttt{MIN\_SOURCE\_SHIPS}} = 10$.
+
+Three properties matter for what follows. First, actions have \textbf{long,
+state-dependent latency}: a decision's consequence resolves tens of steps
+later, and the target's garrison grows in the interim. Second, \textbf{the
+decision is factored}: a source planet chooses \emph{which} target and
+\emph{how many} ships, and the second choice is a small discrete set of sizing
+policies rather than a number. Third, \textbf{joint action is required}: a
+strong planet often cannot be taken by any single source, so a capture requires
+several planets to send fleets that arrive together.
+
+\subsection{Intra-player multi-agent decomposition}
+
+We train one network to play as one player. Within that player, each owned
+planet is an independent agent: it observes its own vision-restricted
+candidate set and emits its own action. Formally we have a Dec-POMDP
+\cite{oliehoek2016concise} per player, with a shared team reward, and we exploit
+homogeneity via parameter sharing across the $40$ planet slots. Each agent's
+observation is a set of $10$ candidate rows of $33$ features describing the
+(source, target) pair; the policy factorises autoregressively as
+\begin{equation}
+\pi(\tau, u \mid o) = \pi_{\text{tgt}}(\tau \mid o)\;
+                      \pi_{\text{ship}}(u \mid o, \tau),
+\label{eq:factored}
+\end{equation}
+a target choice $\tau \in \{1,\dots,10\}$ followed by a sizing action
+$u \in \{\halfa, \alla, \capa, \waita\}$ conditioned on the sampled target.
+The sizing actions realise
+\begin{equation}
+\textsc{size}(u; s, g) =
+\begin{cases}
+\lfloor s/2 \rfloor & u = \halfa\\
+s                   & u = \alla\\
+\min(g, s)          & u = \capa\\
+0                   & u = \waita
+\end{cases}
+\label{eq:sizes}
+\end{equation}
+where $s$ is the source garrison and $g$ is the \emph{gap}, the ships still
+needed to take the target given what teammates have already committed.
+$\capa$ is thus the only sizing action that reads the requirement; $\halfa$ and
+$\alla$ are garrison fractions. Equation~\eqref{eq:sizes} is the single
+definition of send size in the system, shared by the legality mask, the
+realised launch, and the diagnostics --- a point we return to in
+\S\ref{sec:dealias}, because the original defect existed precisely because
+these were three definitions in three places.
+
+\subsection{The transient agent population}
+\label{sec:transient}
+
+The set of agents is not stable. A player who captures a planet \emph{gains an
+agent}; a player who loses one \emph{loses an agent}. Between consecutive
+timesteps $t$ and $t+1$ the agent set can change in both directions, and agent
+``identity'' across that boundary is not meaningful: planet slot $i$ at $t+1$
+may be a planet the player did not control at $t$.
+
+This breaks the usual per-agent temporal-difference machinery. A per-agent
+$Q_i(s_t, a_t)$ bootstrapped from $\max_{a} Q_i(s_{t+1}, a)$ presumes agent $i$
+exists at $t+1$ and is the same decision-maker; here it may not exist, or may
+be a different planet. Padding-and-masking, the SMAC convention, does not fix
+this because the problem is not that agents disappear but that they
+\emph{appear}, carrying no history. \S\ref{sec:factorization} gives our answer.
+
+% ===================================================================
+\section{Three Silent Degeneracies}
+% ===================================================================
+
+\subsection{The bounded-logit confidence ceiling}
+\label{sec:ceiling}
+
+Our target-selection head was originally a three-way categorical over value
+categories whose expectation under weights $[0,1,2]$ served as the target's
+score, which was then used as a logit across the $10$ candidates. The
+construction is superficially attractive --- it looks like a small
+distributional head --- and it is fatal.
+
+\begin{proposition}[Confidence ceiling]
+\label{prop:ceiling}
+Let a categorical policy over $n$ actions have logits $z_i = f(o_i)$ with
+$f$ bounded, $z_i \in [0, b]$. Then for all $i$,
+\begin{equation}
+\pi(i) \;=\; \frac{e^{z_i}}{\sum_j e^{z_j}}
+       \;\le\; \frac{e^{b}}{e^{b} + (n-1)}.
+\end{equation}
+\end{proposition}
+
+The bound is attained when one action sits at $b$ and the rest at $0$. With
+$b = 2$ (the range of an expectation under $[0,1,2]$) and $n = 10$ candidates,
+\begin{equation}
+\pi_{\max} \;=\; \frac{e^2}{e^2 + 9} \;=\; \frac{7.389}{16.389} \;=\; 0.451 .
+\end{equation}
+
+The policy could not commit to a target. Not ``did not learn to'': \emph{could
+not}, for any parameters. And the consequence for the coordination work is the
+part we want to emphasise. Attention on the actor side, COMA credit on the
+critic side, and the claim ledger of \S\ref{sec:ledger} all act by
+\emph{reshaping the target distribution}. All three were operating on a
+distribution algebraically pinned within $0.451$ of uniform. Any measurement of
+their benefit under this head measures the benefit of perturbing a
+near-uniform policy, which is close to no benefit at all.
+
+Two details make this hard to notice. First, the head's three category logits
+had \textbf{no other consumer}: no auxiliary loss, no distributional
+regression, nothing read them but the expectation. So the structure carried no
+inductive bias whose loss would be felt, and a scalar logit is strictly more
+expressive with strictly fewer parameters --- there was never a trade-off to
+evaluate. Second, entropy behaves \emph{plausibly}: it starts near
+$\ln 10 = 2.30$ and decreases, because the policy does sharpen, up to its
+ceiling. An entropy curve that falls is read as a policy that is learning to
+commit. Here it was a policy converging to the most committed distribution its
+parameterisation admitted, which was still nearly uniform.
+
+\paragraph{Repair.} An unbounded scalar logit per candidate
+(\texttt{TargetLogitHead}).
+
+\paragraph{Detection.} The diagnostic is to log
+$\max_i \pi(i)$, not entropy. Entropy is a scalar summary that confounds ``did
+not sharpen'' with ``cannot sharpen''; the max-probability quantile separates
+them immediately, and comparing it against the analytic ceiling of
+Proposition~\ref{prop:ceiling} for the current head turns the question into
+arithmetic. We recommend this as a default instrument for any policy whose
+logits pass through a bounded nonlinearity, which includes every head built on
+a $\tanh$, a sigmoid, a softmax expectation, or a clamped score.
+
+\subsection{Action aliasing}
+\label{sec:aliasing}
+
+\begin{definition}[Aliasing]
+Fix an observation $o$ and let $L(o) \subseteq A$ be the legal action set.
+Actions $a, a' \in L(o)$ are \emph{aliased} if they induce identical
+environment transitions and rewards. Aliasing partitions $L(o)$ into
+consequence classes $C_1, \dots, C_k$ with $k \le |L(o)|$; write
+$\alpha(o) = 1 - k/|L(o)|$ for the \emph{alias fraction}.
+\end{definition}
+
+In our system aliasing arose from a plausible engineering choice. A minimum
+fleet size (\texttt{MIN\_SOURCE\_SHIPS} $= 10$) existed to stop the policy
+trickling out unproductive one- and two-ship fleets. It was enforced as a
+\textbf{post-hoc transform}: the sizing action was chosen freely, and the
+resulting size was then rounded \emph{up} to the floor. Consider $s = 10$:
+$\halfa \to \lfloor 5 \rfloor \to 10$, $\alla \to 10$, and
+$\capa \to \min(g,10) \to 10$. Three semantically distinct actions, one
+consequence. More damagingly, $\halfa$ and $\capa$ aliased across the whole
+$s \in [10, 20]$ band whenever $g < 10$ --- which is the modal attacking
+configuration, since garrisons cluster low and the gap is often small.
+
+Measured on attacking (foreign-target) decisions before repair, the alias
+fraction was $\alpha = 0.765$; over all decisions, the mean number of
+consequence-distinct options was $1.606$ against $2.243$ legal actions. The
+policy's sizing head was a four-way categorical resolving, on average, fewer
+than two outcomes.
+
+Aliasing is worse than dead head capacity, because two mechanisms actively
+misuse it.
+
+\subsubsection{Entropy regularisation is biased by alias multiplicity}
+
+\begin{proposition}[Multiplicity prior]
+\label{prop:entropy}
+Let $H(\pi) = -\sum_{a \in L} \pi(a)\log \pi(a)$ be maximised subject to no
+other constraint. The maximiser is uniform on $L$, and therefore the induced
+distribution over consequence classes is
+\begin{equation}
+\pi(C_j) \;=\; |C_j| \,/\, |L| .
+\end{equation}
+\end{proposition}
+
+The entropy bonus does not express indifference over \emph{outcomes}; it
+expresses indifference over \emph{labels}, and thus imposes a prior over
+outcomes proportional to how many labels each outcome happens to have. In the
+$s = 10$, $g < 10$ regime above, the consequence ``send
+$\lfloor s/2 \rfloor$'' carried two of three labels and the consequence ``send
+$s$'' carried one, so the entropy term pushed a $2\!:\!1$ prior toward
+half-sends with no value-based justification whatsoever. This bias is invisible
+in the entropy curve --- entropy is exactly as high as the regulariser wants it
+to be --- and invisible in the action-frequency curves unless one already knows
+to group them by consequence.
+
+\subsubsection{Aliasing attenuates the counterfactual advantage}
+
+The COMA advantage for agent $i$ is
+\begin{equation}
+A_i^{\text{coma}} \;=\; Q(s, \mathbf{a}) \;-\;
+  \sum_{a' \in L} \pi_i(a' \mid o_i)\, Q(s, (\mathbf{a}_{-i}, a')).
+\label{eq:coma}
+\end{equation}
+
+\begin{proposition}[Advantage attenuation]
+\label{prop:attenuation}
+Suppose $Q$ is exact, so $Q(s,(\mathbf{a}_{-i},a')) = q_j$ for all
+$a' \in C_j$. Let $p_j = \pi_i(C_j)$. Then
+\begin{equation}
+A_i^{\text{coma}} \;=\; q_{J(a_i)} - \sum_j p_j q_j ,
+\end{equation}
+a quantity that depends on $a_i$ only through its class. In particular, if
+$k = 1$ then $A_i^{\text{coma}} = 0$ identically, and more generally the
+achievable variance of $A_i^{\text{coma}}$ is the between-class variance of
+$q$, which is non-increasing as classes merge.
+\end{proposition}
+
+The consequences are worth stating plainly. Aliasing does not make the
+counterfactual advantage \emph{wrong}; it makes it \emph{small}, and it does so
+for a reason a practitioner will not find by inspecting the critic. A
+sizing decision with all options aliased receives exactly zero counterfactual
+credit --- correctly, since the choice is genuinely irrelevant --- but the
+policy is nonetheless being asked to output a distribution over those options,
+and the entropy term of Proposition~\ref{prop:entropy} is the only gradient it
+receives. The head is therefore driven entirely by alias multiplicity in
+precisely the states where credit assignment has nothing to say. Since
+$\alpha = 0.765$ of attacking decisions contained at least one aliased pair,
+this was the typical case in exactly the subset of decisions where coordination
+matters.
+
+Note also the interaction with the domain's requirement structure. $\capa$ is
+the \emph{only} requirement-aware sizing action. The post-hoc round-up
+therefore did not merely blur three actions together; it specifically erased
+the one action capable of answering ``send exactly what is still needed,''
+making right-sized contribution to a joint assault \textbf{inexpressible} at
+the modal garrison size. A coordination mechanism cannot learn to coordinate
+sizing if the coordinated size is not in the action space.
+
+\paragraph{Repair.} \S\ref{sec:dealias}.
+
+\subsection{Counterfactual residual amplification}
+\label{sec:amplification}
+
+The third degeneracy is internal to COMA and, we believe, is the most broadly
+relevant of the three, because it does not depend on any defect in the
+surrounding system.
+
+Equation~\eqref{eq:coma} is a difference of two evaluations of \emph{the same}
+learned head. Write the learned head as $Q_\theta = Q^\star + \varepsilon$,
+where $\varepsilon$ is approximation error. Then
+\begin{equation}
+A^{\text{coma}}_\theta \;=\; \underbrace{A^{\text{coma}}_{\star}}_{\text{signal}}
+  \;+\; \underbrace{\Big(\varepsilon(a_i) - \textstyle\sum_{a'} \pi_i(a')\varepsilon(a')\Big)}_{\text{residual}} .
+\label{eq:residual}
+\end{equation}
+
+Two facts about our setting --- and about most long-horizon team-reward
+settings --- make the residual dominate. First, the signal is small: it is the
+difference between two actions of \emph{one} agent within \emph{one} timestep,
+in a game where a single planet's choice moves the team return slightly.
+Second, the residual is large: $Q_\theta$ regresses a $500$-step team return,
+and its error is on the scale of that regression problem, not on the scale of
+per-agent differences. The two terms in \eqref{eq:residual} are differences
+of $\varepsilon$ at nearby inputs, so they are correlated and partially cancel,
+but there is no reason for the cancellation to reach the magnitude of
+$A^{\text{coma}}_{\star}$.
+
+The amplification step is what converts this from ``a noisy advantage'' into
+``no signal at all.'' Standard practice normalises advantages to zero mean and
+unit variance per minibatch. Applying that to \eqref{eq:residual} multiplies by
+$1/\sqrt{\operatorname{Var}(A_\star) + \operatorname{Var}(\text{residual})}$.
+When the residual dominates, the output is a unit-variance quantity that is
+almost entirely $\varepsilon$: normalisation has taken a small signal buried in
+error and rescaled the \emph{error} to full magnitude. PPO then consumes it as
+if it were an advantage.
+
+There is a further structural problem, which we consider the decisive one.
+\textbf{If the actor's advantage is $A^{\text{coma}}$ alone, the actor's
+gradient contains no reward term.} Reward enters only through $Q_\theta$'s
+regression target. The actor is therefore optimising a difference of two
+outputs of a function that is itself only weakly identified with respect to the
+distinctions being asked of it. Nothing in the objective tells the actor that
+captures, eliminations, or the early-win bonus exist; it is told only what one
+head believes about their relative attribution.
+
+\paragraph{Repair: blend, and normalise before blending.}
+We keep the reward-carrying temporal signal and use COMA only to differentiate
+agents on top of it:
+\begin{equation}
+A_i \;=\; \widehat{A^{\text{gae}}} \;+\; \lambda \, \widehat{A_i^{\text{coma}}},
+\qquad \lambda = 0.3,
+\label{eq:blend}
+\end{equation}
+where $\widehat{\cdot}$ denotes standardisation over active-agent entries
+computed \emph{separately for each term before mixing}, and $A^{\text{gae}}$ is
+the scalar team GAE advantage \cite{schulman2016gae} broadcast across the
+player's agents. The ordering is not cosmetic. Standardising after mixing, or
+mixing raw values, lets whichever term has the larger raw scale dominate and
+makes $\lambda$ meaningless; standardising first makes $\lambda$ a genuine
+mixing ratio. The team term is what tells every agent of a player that reward
+exists; the COMA term redistributes it across agents.
+
+\paragraph{Detection.} Log
+$\operatorname{std}(A^{\text{coma}})$ over active agents alongside the $Q$
+head's RMS regression error $\sqrt{2\,\mathcal{L}_Q}$. Residual amplification is
+present exactly when the former is small relative to the latter, and the ratio
+is the signal-to-noise estimate that decides whether a pure-COMA advantage is
+usable at all. \needsrun{we did not log $\operatorname{std}(A^{\text{coma}})$
+in the reported run; \S\ref{sec:experiments} marks this. The argument above is
+mechanistic plus the measured magnitude of $\mathcal{L}_Q$, not a measured SNR.}
+
+% ===================================================================
+\section{Method}
+% ===================================================================
+
+\subsection{Temporal--spatial credit factorisation}
+\label{sec:factorization}
+
+Recall from \S\ref{sec:transient} that our agent population is transient, so a
+per-agent $Q$ bootstrapped across a step boundary is ill-posed. Our
+architecture avoids the issue by \textbf{factorising credit along two axes and
+assigning each axis to a different estimator}:
+
+\begin{itemize}
+\item \textbf{Temporal credit is team-level.} A single centralised critic
+  $V(s)$ over a pooled summary of the player's whole board, with GAE
+  \cite{schulman2016gae} on the scalar team reward, produces the team return
+  $G_t$ and the temporal advantage. Every quantity here is a property of the
+  \emph{state and time}, never of an agent, so transient agent identity never
+  enters.
+\item \textbf{Spatial credit is within-timestep.} COMA supplies the per-agent
+  differentiation, computed entirely from tensors stored at a single timestep
+  $t$: each agent's counterfactual baseline marginalises its own target choice
+  against the other agents' \emph{actually chosen} actions at that same $t$.
+  No expectation crosses a step boundary.
+\end{itemize}
+
+This is the design decision we would most want a reader to take away, because
+the natural alternative is a trap. Bootstrapping the per-agent $Q$ from the
+next step's agents --- the obvious way to give COMA temporal reach --- is
+exactly where transient identity breaks: the target of the bootstrap is
+indexed by agents that may not have existed one step earlier. Restricting the
+counterfactual to a single timestep costs the per-agent estimator its temporal
+horizon, and recovers it from the team critic, which is well-defined at
+arbitrary horizon precisely because it is not indexed by agents.
+
+Concretely, the counterfactual operates on the \emph{target-choice} dimension.
+For each active agent $i$ we compute $Q_i \in \mathbb{R}^{10}$ over its
+candidate target slots and take
+\begin{equation}
+A_i^{\text{coma}} \;=\; Q_i[\tau_i] - \sum_{c=1}^{10} \pi_{\text{tgt}}(c \mid o_i)\, Q_i[c],
+\label{eq:ourcoma}
+\end{equation}
+zeroed on inactive agents. Emitting $Q$ for all of agent $i$'s slots in one
+forward pass makes the baseline a single dot product rather than $10$ critic
+evaluations. The sizing action shares the agent's advantage rather than getting
+its own counterfactual; \S\ref{sec:limitations} discusses this choice.
+Both $V$ and the COMA $Q$ head regress the same \emph{raw} team return $G_t$,
+with no return normalisation, so that all advantage and value scales stay
+mutually coherent.
+
+The $Q$ head is conditioned on a \textbf{leave-one-out encoding of the other
+agents' chosen actions}, computed in $O(P)$ rather than $O(P^2)$ at fixed
+shape: with $e_j$ the encoding of agent $j$'s chosen (target, size) pair, zeroed
+for inactive agents, agent $i$ receives $\sum_j e_j - e_i$. This is what makes
+the baseline \emph{counterfactual with respect to teammates} rather than merely
+per-agent.
+
+\subsection{Actor-side coordination by self-attention}
+
+Coordination requires that an agent's decision depend on its siblings'. In the
+baseline architecture nothing coupled them: each (source, target) row was
+encoded independently and each agent sampled in its own vectorised lane. We add
+multi-head self-attention over \emph{source} tokens, where an agent's token is
+the masked mean of its candidate embeddings, and re-enter the attended context
+by broadcast-concatenating it into every candidate embedding. Because the
+sizing head reads the \emph{selected} candidate's embedding, the context reaches
+both heads without changing the sizing head's interface.
+
+\paragraph{A masking hazard worth naming.}
+The attention key mask over $40$ padded agent slots must be
+$\texttt{active}[\,j\,] \lor \delta_{ij}$ --- the diagonal \textbf{forced true}.
+Without the forced diagonal, a query row belonging to a fully inactive slot
+(an unused player slot, or a planet with no valid candidates) has every key
+masked, its softmax is $0/0$, and the resulting NaN propagates into the shared
+parameters' gradients, destroying the run. Masked-out rows are excluded from
+every loss term, so it is tempting to reason that their outputs do not matter;
+under parameter sharing this reasoning is wrong, because the NaN reaches the
+shared weights before the loss mask is applied. For the same reason all masked
+logits use \texttt{finfo.min} rather than $-\infty$, so that a hypothetically
+all-masked row yields a finite (uniform) log-softmax instead of NaN.
+
+\subsection{De-aliasing by consequence-distinct legality}
+\label{sec:dealias}
+
+We repair aliasing in two stages, and it is worth separating them because the
+first is insufficient in an instructive way.
+
+\paragraph{Stage 1: the floor becomes a legality condition.}
+Instead of choosing an action and rounding its size up to the floor, an action
+whose \emph{own realised size} falls below the floor is \textbf{illegal}
+against a foreign target:
+\begin{equation}
+\textsc{legal}(u) \;\Leftarrow\;
+  \big(\textsc{size}(u) \ge \text{\texttt{MIN\_SOURCE\_SHIPS}} \;\lor\; \text{own target}\big)
+  \;\land\; \textsc{size}(u) > 0 .
+\end{equation}
+Nothing is ever resized after selection. This is also \emph{strictly stronger}
+as a floor than the round-up was: the round-up manufactured $10$-ship fleets
+out of $3$-ship intentions, whereas an illegal action is simply not taken.
+Own-target transfers are exempt, since consolidating onto a staging planet is
+not attrition food. A zero-size send is illegal everywhere, so that a no-op does
+not compete with $\waita$ for probability mass. Stage 1 took the foreign alias
+fraction from $0.765$ to $0.562$.
+
+\paragraph{Stage 2: consequence-distinctness.}
+The residual $0.562$ was a different kind of duplicate: not sizes manufactured
+by a transform, but \emph{coincidences of the requirement}. $\alla$ and $\capa$
+coincide when $g \ge s$ (``the gap exceeds everything I have''), and $\halfa$
+and $\capa$ coincide when $g = \lfloor s/2 \rfloor$. We therefore add
+\begin{equation}
+\textsc{legal}(\capa) \;\Leftarrow\;
+  \forall u' \in \{\halfa,\alla\}:\;
+  \textsc{legal}(u') \Rightarrow \textsc{size}(\capa) \ne \textsc{size}(u') .
+\label{eq:distinct}
+\end{equation}
+
+Three details in \eqref{eq:distinct} are load-bearing. First, it is stated as
+\emph{size-distinctness} rather than as the equivalent-looking condition
+$g < s$, for the same reason the floor became a size condition: one definition,
+expressed in the units legality actually depends on, which stays correct if
+\eqref{eq:sizes} ever changes. The two formulations coincide on the dominant
+case ($\min(g,s) < s \Leftrightarrow g < s$, exactly) but the distinctness form
+also removes the $g = \lfloor s/2 \rfloor$ coincidence with the same rule at no
+extra cost. Second, the comparison is against actions that are
+\emph{themselves legal}: a size shared with an illegal action is not a
+duplicate, because that action cannot be chosen. Third, $\capa$ is the side
+dropped, and because it is last in the ordering, dropping it never removes the
+\emph{first} occurrence of a size --- so the count of distinct consequences is
+invariant under the rule by construction.
+
+That third point is what makes the rule safe, and it is where a purely
+statistical validation would have been inadequate.
+
+\subsubsection{Verification by exhaustive enumeration}
+\label{sec:enumeration}
+
+The claim to establish is a \emph{per-decision invariant}: for every input, no
+two legal actions share a consequence, and no consequence that was previously
+expressible has been lost. Our first instinct was to validate it as most RL
+changes are validated, by comparing an aggregate over two rollout arms. That is
+invalid here, and the reason generalises: the two arms visit \emph{different
+states}, because the intervention changes the action space and therefore the
+trajectory distribution. We observed exactly this --- the aggregate distinct-size
+count moved between arms while the per-decision property held, because the arms
+sampled different numbers of decisions of different kinds. An aggregate over
+non-matched populations cannot establish a per-decision invariant, in either
+direction.
+
+The legality rule is a \emph{pure function} of a small domain: the source
+garrison $s$, the gap $g$, and a target-ownership bit. So we enumerate it. Over
+$s, g \in \{0,\dots,60\}^2 \times \{\text{own}, \text{foreign}\}$ --- $7442$
+points --- we assert:
+\begin{enumerate}
+\item $\waita$ is always legal, so no row is ever fully masked;
+\item no two legal actions share a size ($0$ of $7442$ violations);
+\item every legal foreign send meets the floor, and no legal send is zero;
+\item legality is a subset of a permissive reference rule (floor and ownership
+  only), i.e.\ the rule only ever \emph{removes} actions;
+\item \textbf{no expressible consequence is lost}: for every input and every
+  size permitted by the reference rule, some legal action realises that size
+  ($0$ of $7442$ lost);
+\item \textbf{negative control against vacuity}: the distinctness clause is
+  actually binding somewhere ($1367$ of $7442$ points, $18.4\%$), so items 2
+  and 5 are not trivially true;
+\item $\texttt{has\_free\_target} = \text{false}$ leaves only $\waita$ legal.
+\end{enumerate}
+
+Item 5 is the one no aggregate metric can see: a distinctness rule that fired
+too aggressively would silently shrink the action space, and the alias fraction
+--- being a ratio over the legal set --- would \emph{improve} as a result.
+Item 6 guards the opposite failure. We note in passing that enumeration also
+settled a design question we had reasoned about incorrectly: we had believed the
+``already-legal'' qualifier in \eqref{eq:distinct} was load-bearing, and
+measurement showed it is currently non-binding ($0$ of $7442$ points differ
+from the naive rule) because a sub-floor $\halfa$ implies a sub-floor equal-size
+$\capa$. It remains the right formulation --- it stays correct if the floor ever
+becomes per-target --- but the honest status is ``currently redundant,'' which
+we would not have known from reasoning alone.
+
+We recommend this pattern generally: \textbf{when an intervention asserts a
+per-decision invariant over a low-dimensional pure function, enumerate the
+domain instead of aggregating over rollouts.} It is cheaper, it is a proof
+rather than evidence, and it is immune to the population-mismatch artifact that
+makes the aggregate version misleading.
+
+\subsection{Coordination by construction: the arrival-bucketed claim ledger}
+\label{sec:ledger}
+
+Learned coordination is layered on a structural mechanism. Within a step,
+agents commit sequentially to a shared \emph{claim ledger}, and a foreign target
+is removed from later agents' candidate sets once it is \emph{saturated}:
+\begin{equation}
+\textsc{sat} \;=\;
+  \big(\textsc{claimed} \ge \textsc{required}\big)
+  \;\lor\;
+  \big(\textsc{inflight} \ge \textsc{required}_{\text{gross}} \cdot \gamma\big),
+\end{equation}
+with $\gamma = 1.2$. The margin exceeds $1$ deliberately: an in-flight friendly
+fleet is not a certainty (it can be intercepted), so a false ``covered''
+reading makes agents skip live targets, which is the dangerous direction.
+Measured coverage ratios at redundant launches are heavily over-covered
+(median $1.80$, $p75$ $3.26$, $p90$ $5.56$), so $\gamma = 1.2$ suppresses
+about $83\%$ of redundancy while admitting $16.8\%$; $\gamma = 1.1$ admits
+$7.5\%$ and $\gamma = 1.5$ admits $36.0\%$.
+
+The subtlety is that the ledger must be bucketed by \textbf{predicted arrival
+time}, not by target identity. Because fleets take many steps to arrive, two
+agents launching at one target in one step may deliberately land in
+\emph{different} arrival windows --- a sequenced assault --- while two agents
+landing in the \emph{same} window either mass productively or waste ships. A
+naive ``one fleet per target per step'' rule forbids both, and in particular
+forbids massing, which is the entire point of multi-agent play in this domain.
+Note also that the saturation test permits several individually-insufficient
+sends at one target: that is precisely the massing path, and it is sanctioned by
+design.
+
+\subsection{Exact on-policy replay under sibling-dependent masks}
+\label{sec:replay}
+
+The ledger creates a problem that we expect to recur in any system that adds
+inter-agent structure to PPO, and that fails silently.
+
+\textbf{The effective action set is not a pure function of the state.} It
+depends on what siblings committed earlier in the same step. Under the
+sequential factorisation
+$\pi(a_1,\dots,a_n) = \prod_i \pi(a_i \mid \text{claims}_{<i})$, the per-agent
+log-probability is only correct if the update-time forward pass conditions on
+\emph{the same} claim state that the behaviour policy sampled under. The same
+holds for the sizing mask, whose legality now depends on the realised sizes
+\eqref{eq:sizes} --- functions of the garrison and of the ledger gap at that
+agent's position in the commitment ordering.
+
+Neither is cheaply reconstructible at update time; the gap in particular is a
+function of the claim scan's carry. So we \textbf{store the realised masks in
+the transition and replay them verbatim}. Anything else makes the PPO
+importance ratio approximate rather than exact, and the failure is silent: the
+ratio drifts, the clipping fraction changes, and the run merely trains slightly
+worse. We adopt as an invariant that \emph{every} added computation --- the
+attention context, the COMA $Q$ --- must be a deterministic function of stored
+transition tensors and parameters, so that recompute-time log-probabilities
+equal act-time log-probabilities exactly. For attention this is a real
+constraint: the context depends on which siblings were active, so the
+active-agent mask must itself be stored and replayed. We verify the invariant
+directly by asserting recomputed log-probabilities equal stored ones under
+unchanged parameters.
+
+% ===================================================================
+\section{Diagnostic Instrumentation}
+\label{sec:diagnostics}
+% ===================================================================
+
+Because all three degeneracies are silent in standard curves, the instruments
+are a contribution in their own right. We report the discipline as well as the
+instruments, since two of ours were mis-specified and the discipline is what
+caught them.
+
+\paragraph{D1. Report a ratio's denominator, always.}
+The alias fraction $\alpha$ is a ratio over the legal set, so \emph{deleting
+actions improves it mechanically}. Reporting it alone would let our own repair
+look successful by construction. The honest companion is the legal
+\emph{count} on the same population. Before repair, the foreign legal count was
+exactly $3.000$ by construction; after, it is $\approx 1.75$. So nominal
+legality did fall --- and the number that matters, the count of
+consequence-distinct options, \emph{rose} from $1.606$ to $\approx 1.75$
+(\S\ref{sec:experiments} notes the population caveat on that comparison). The
+repair removed labels, not options. Neither statement is available from $\alpha$
+alone.
+
+\paragraph{D2. Condition ratios to defeat availability artifacts.}
+A falling usage share of an action confounds ``the policy likes it less'' with
+``it was legal less often.'' We therefore log the $\capa$ share three ways:
+unconditional, conditional on $\capa$ being legal, and conditional on
+$g \ge \text{floor}$. When all three move together the shift is a preference
+change; when only the unconditional one moves it is an availability artifact.
+
+\paragraph{D3. Derive a chance baseline for every mechanism-artifact
+diagnostic.}
+Our ledger buckets arrival times at fixed width, so it structurally cannot see
+a co-arriving pair that straddles a bucket edge. We log that blind spot as
+$(\text{co-arrivals}_{\text{exact}} - \text{co-arrivals}_{\text{bucketed}})$,
+both per launch and as a \emph{share} of co-arrivals --- and we derive what the
+share would be under no policy behaviour at all. With arrival times roughly
+uniform over a $40$-step span and buckets of width $8$, about $0.44$ of genuine
+co-arrivals straddle an edge by geometry alone. A measured share near $0.44$
+therefore means ``fixed-bucketing artifact, widening the buckets buys an
+artifact correction''; a share well clear of $0.44$ would mean the policy is
+learning to straddle edges, which is a behavioural finding. Without the derived
+baseline the two are indistinguishable, and the per-launch series alone is
+actively misleading: it rises whenever co-arrivals rise, whether or not the
+blind spot is growing.
+
+\paragraph{D4. Negative controls against vacuity.}
+Every invariant assertion is paired with a check that it is not trivially
+satisfied --- for \eqref{eq:distinct}, that the clause binds on $18.4\%$ of the
+domain (\S\ref{sec:enumeration}). An assertion that can never fail is not
+evidence.
+
+\paragraph{D5. Pre-register the direction.}
+We record, in the code, the expected direction of each diagnostic before the
+run, together with the reference value. This converts post-hoc rationalisation
+into a falsifiable check, and it is how we found that our sizing repair did
+\emph{not} produce the predicted effect (\S\ref{sec:experiments}): the
+pre-registered expectation was that the overshoot ratio would fall from $2.203$
+toward $1.0$, and it rose.
+
+\paragraph{Two instruments we got wrong.}
+Honesty about instrumentation requires reporting the failures. (i) A
+``large-capture success rate'' compared a numerator counting \emph{planets that
+changed owner}, gated to previously-neutral planets, against a denominator
+counting \emph{$\capa$ actions aimed at large targets}. Captures from a live
+opponent could never enter the numerator, and successes were not attributed to
+the action being measured. The ratio held near $0.10$ while its denominator
+halved: two unrelated drifting counts. (ii) An ``early win rate'' was
+$\text{eliminations}/\text{terminations}$ where the elimination predicate is
+$|\text{active players}| \le 1$ --- symmetric, so our agent \emph{being}
+eliminated counted identically to our agent winning. It is a valid decisiveness
+measure and an invalid win rate. Both are excluded from
+\S\ref{sec:experiments}. The general lesson is D1 in a sharper form:
+\textbf{state the population of the numerator and of the denominator
+separately, and check that they are the same population.}
+
+% ===================================================================
+\section{Experiments}
+\label{sec:experiments}
+% ===================================================================
+
+\draftnote{This section is the submission's weak point and we state its status
+plainly. The mechanism results (Table~\ref{tab:dealias}, \S\ref{sec:enumeration})
+are complete and are the paper's core. The learning-performance results are
+one run of one configuration; the ablation and baseline tables are specified
+but not yet run. Do not submit until the \needsrun{} cells are filled.}
+
+\subsection{Setup}
+
+$64$ parallel environments, $128$-step rollouts, $4$ PPO epochs over $128$
+minibatches, learning rate $3\times10^{-4}$, $\gamma = 0.99$,
+$\lambda_{\text{gae}} = 0.95$, clip $0.2$, $V$ coefficient $0.5$, $Q$
+coefficient $0.5$, entropy coefficient $0.01$, $\lambda = 0.3$
+\eqref{eq:blend}. The network has $261{,}575$ parameters. Implementation in
+JAX/Flax, fully jitted and vectorised over environments and agent slots.
+Episodes are $500$ steps.
+
+\subsection{Mechanism results}
+
+Table~\ref{tab:dealias} reports the de-aliasing progression. These are the
+paper's cleanest numbers: the alias fraction on attacking decisions goes to
+exactly zero and stays there for the whole run, as the enumeration of
+\S\ref{sec:enumeration} predicts it must.
+
+\begin{table}[t]
+\centering
+\caption{De-aliasing progression on attacking (foreign-target) decisions.
+$\alpha$ is the alias fraction; ``legal'' and ``distinct'' are mean counts of
+legal actions and of consequence-distinct options. The $1.606$ / $2.243$ figures
+are measured over \emph{all} decisions rather than foreign-only, so the
+distinct-count comparison across the first and last rows mixes populations
+slightly; the direction is unambiguous but the magnitude should be re-measured
+foreign-only.}
+\label{tab:dealias}
+\begin{tabular}{lccc}
+\toprule
+Configuration & $\alpha$ (foreign) & legal & distinct \\
+\midrule
+Post-hoc round-up floor       & $0.765$ & $3.000$ & $1.606^{*}$ \\
+Floor as legality (Stage 1)   & $0.562$ & \needsrun{} & \needsrun{} \\
+$+$ distinctness (Stage 2)    & $\mathbf{0.000}$ & $\approx 1.75$ & $\approx 1.75$ \\
+\bottomrule
+\multicolumn{4}{l}{\footnotesize $^{*}$ all-decision figure, against $2.243$ legal.}
+\end{tabular}
+\end{table}
+
+The bounded-logit ceiling of \S\ref{sec:ceiling} is analytic: $0.451$ maximum
+target probability under the original head, unbounded after repair.
+\needsrun{measure the realised $\max_i \pi(i)$ under both heads to confirm the
+old head saturated its bound and the new one exceeds it --- this is the direct
+empirical form of Proposition~\ref{prop:ceiling} and is cheap.}
+
+\subsection{Learning results (single run)}
+
+Over $120$ iterations of the final configuration: mean episode reward rose
+monotonically from $0.2$ to $0.8$; entropy fell from $2.6$ to $\approx 1.5$ and
+stabilised; the alias fraction was identically $0.000$ throughout. Value loss
+rose from $20$ to $110$ and the $Q$ loss from $20$ to $65$, which is
+\emph{expected} and not divergence: both heads regress the raw team return, and
+squared error scales as (relative error $\times$ return scale)$^2$. A $4\times$
+growth in return scale would produce $\approx16\times$ growth in loss at
+constant relative accuracy; the observed $5.5\times$ implies relative critic
+accuracy \emph{improved} by roughly $1.7\times$. This is the kind of reading
+that raw-scale regression requires, and it is why we do not normalise returns.
+
+\subsection{The pre-registered prediction that failed}
+
+Per D5 we must report a failed prediction. The sizing repair was expected to
+move attacks toward the requirement: the overshoot ratio (ships sent divided by
+ships required, among attacks that could succeed) was to fall from a
+pre-repair $2.203$ toward $1.0$, and the sufficient-attack share to rise from
+$0.313$. Neither happened. Overshoot rose to $\approx 4.0$ and the sufficient
+share was flat-to-down at $\approx 0.25$. Meanwhile the policy \emph{abandoned}
+the requirement-aware action: the $\capa$ share fell from $0.10$ to $0.06$, and
+--- per D2 --- fell on all three conditionings, including conditional on $\capa$
+being legal ($0.37 \to 0.24$) while $\capa$'s legal count \emph{rose}. Mass
+moved to $\alla$ ($0.23 \to 0.32$).
+
+We offer a mechanism, and label it a hypothesis. $\capa$ sends
+$\min(g,s)$, the minimum sufficient amount \emph{at decision time}, but the
+fleet arrives tens of steps later with the defender's production added, so an
+exactly-sufficient send is systematically insufficient on arrival. If so,
+$\capa$ is currently a trap action and the policy is correctly avoiding it ---
+which would mean that de-aliasing successfully made the action distinct, and
+thereby exposed that the action's \emph{semantics} are wrong. The fix would be
+to define $\capa$ against the \emph{predicted} garrison at arrival rather than
+the current one. \needsrun{test directly by re-running with an
+arrival-time-predicted gap and comparing the $\capa$ share and overshoot.}
+
+We also cannot currently resolve whether the observed rise in co-arriving
+same-target launches ($0.075 \to 0.13$ per launch) is productive massing or
+waste, because our co-arrival counter has \textbf{no sufficiency test} --- it
+counts overlap, not whether the overlapping fleets were jointly necessary. The
+evidence splits: the aggregate ships-to-requirement ratio rose ($0.5 \to 0.75$)
+while per-launch sufficiency stayed flat, which is the signature of several
+insufficient fleets combining; but the pre-registered reading of a rise in the
+co-arrival term specifically is waste. \needsrun{add a joint-sufficiency
+counter: for each co-arriving group, whether \emph{combined} ships exceed the
+requirement. The co-arrival pair mask is already computed, so this is nearly
+free, and it converts an ambiguous overlap score into a massing-versus-overkill
+split. This is the single most valuable missing instrument.}
+
+\subsection{Required ablations and baselines}
+
+\begin{table}[t]
+\centering
+\caption{Ablations. Each row removes one component from the full system.
+Primary metric: win rate against the fixed scripted opponent; secondary:
+per-launch co-arrival waste (once the joint-sufficiency split of the previous
+subsection exists). Five seeds, mean $\pm$ 95\% CI.}
+\label{tab:ablation}
+\begin{tabular}{lcc}
+\toprule
+Configuration & Win rate & Co-arrival waste \\
+\midrule
+Full system                          & \needsrun{} & \needsrun{} \\
+$-$ unbounded logit (bounded head)   & \needsrun{} & \needsrun{} \\
+$-$ de-aliasing (round-up floor)     & \needsrun{} & \needsrun{} \\
+$-$ GAE blend ($\lambda$: COMA only) & \needsrun{} & \needsrun{} \\
+$-$ COMA ($\lambda = 0$)             & \needsrun{} & \needsrun{} \\
+$-$ self-attention                   & \needsrun{} & \needsrun{} \\
+$-$ claim ledger                     & \needsrun{} & \needsrun{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} specifies the ablation grid. The
+$-$\,GAE\,blend row is the direct test of \S\ref{sec:amplification} and should
+be paired with logged $\operatorname{std}(A^{\text{coma}})$ versus
+$\sqrt{2\mathcal{L}_Q}$; the $-$\,de-aliasing row is the direct test of
+\S\ref{sec:aliasing}. External baselines (IPPO; MAPPO without attention or
+COMA; a value-decomposition method such as QMIX adapted to the factored action
+space) are needed for absolute context. As a reference point, before any of the
+work reported here, this architecture plateaued at $50$--$63\%$ against the
+scripted opponent under \emph{both} evolution strategies and PPO --- the
+optimiser-independence of that plateau is what first suggested a capacity or
+expressiveness ceiling rather than a credit-assignment problem, and is the
+observation this paper grew from. \needsrun{win rate of the repaired system
+against the same opponent, which is the headline number and is currently
+absent.}
+
+% ===================================================================
+\section{Limitations}
+\label{sec:limitations}
+% ===================================================================
+
+The empirical evidence is asymmetric. The mechanism claims --- the ceiling of
+Proposition~\ref{prop:ceiling}, the aliasing analysis of
+Propositions~\ref{prop:entropy}--\ref{prop:attenuation}, and the enumerated
+correctness of the de-aliasing rule --- are established. The claim that
+repairing these degeneracies \emph{improves task performance} is, at
+submission time, supported by one run of one configuration without seeds,
+ablations, or external baselines. We have deliberately not presented the
+single run as if it were more than that.
+
+The residual-amplification argument of \S\ref{sec:amplification} is
+mechanistic, supported by the measured magnitude of the $Q$ regression loss but
+not by a measured signal-to-noise ratio, because we did not log the COMA
+advantage's dispersion. This is the cheapest missing measurement in the paper.
+
+Three design choices are unvalidated. The counterfactual acts on the target
+dimension only, with the sizing action sharing the agent's advantage; a
+factored counterfactual over both dimensions is the natural comparison.
+Environment state is not restored on resume, which is acceptable for on-policy
+PPO but means a long run is a sequence of independently-initialised segments.
+And $\lambda = 0.3$ in \eqref{eq:blend} was set by reasoning about scale, not
+by a sweep.
+
+Finally, the results are from one domain. We believe the three degeneracies are
+general --- bounded logits appear wherever a score passes through a saturating
+map, aliasing wherever a discrete action set is mapped through a sizing or
+parameterisation function, and residual amplification wherever a counterfactual
+baseline is differenced out of a head regressing a long-horizon return --- but
+generality is an argument here, not a measurement.
+
+% ===================================================================
+\section{Conclusion}
+% ===================================================================
+
+We set out to make parameter-shared per-planet agents cooperate, assumed the
+problem was credit assignment, and implemented the standard remedies. The
+remedies were not what was missing. Three times, a degeneracy elsewhere had
+already destroyed the information the credit-assignment machinery existed to
+distribute: a bounded policy head that could not express confidence, an action
+space in which distinct actions did the same thing, and a counterfactual
+estimator whose signal was smaller than its own approximation error and which
+normalisation then amplified into noise.
+
+The uncomfortable common feature is that all three were invisible in reward,
+loss, and entropy. If there is one transferable claim in this paper it is that
+in cooperative MARL, \textbf{the expressiveness of the per-agent decision
+problem should be measured before the credit-assignment algorithm is
+changed} --- and that measuring it requires instruments built for the purpose:
+maximum action probability against its analytic ceiling, consequence-distinct
+option counts alongside legal-action counts, counterfactual dispersion against
+critic residual, and per-decision invariants established by enumerating a pure
+function's domain rather than by aggregating over rollouts whose state
+distributions the intervention itself has changed.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

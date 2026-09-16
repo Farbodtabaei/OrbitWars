@@ -9,9 +9,12 @@ import jax
 import jax.numpy as jnp
 
 from training.config import (
-    MAX_AGENTS, SHIP_VALUE_COEF, SHIP_VALUE_NORM, PLANET_COUNT_COEF,
+    MAX_AGENTS, MAX_PLANETS, SHIP_VALUE_COEF, SHIP_VALUE_NORM, PLANET_COUNT_COEF,
     PRODUCTION_COEF, STEP_PENALTY, TERMINAL_LOSS_REWARD, TERMINAL_TIMEOUT_WIN_REWARD,
     TERMINAL_TIE_REWARD, TERMINAL_ELIMINATION_WIN_REWARD, EARLY_WIN_COEF, DENIAL_COEF, CAPTURE_VALUE_COEF
+)
+from training.attribution import (
+    delivered_ships_matrix, capture_credit_fractions, scatter_to_sources,
 )
 
 
@@ -270,3 +273,210 @@ def compute_all_player_rewards(prev_state, new_state, num_agents, terminated, el
     for k in REWARD_TERM_KEYS[1:]:
         rewards = rewards + terms[k]
     return rewards, terms
+
+
+# ============================================================
+# PER-PLANET ATTRIBUTION
+# ============================================================
+# One rule decides where every quantity lands:
+#   - a NEWLY GAINED planet's quantities go to the source planets whose fleets
+#     took it, split by ships delivered (so massing shares the credit)
+#   - a HELD or LOST planet's quantities go to that planet itself
+#   - a FLEET's quantities go to its from_planet_id
+# Every destination is therefore a planet the player owned at prev_state, which
+# is exactly the agent set that acted this step. Anything with no valid
+# destination goes to `shared_remainder` rather than being dropped, which is what
+# makes the decomposition closed and auditable.
+
+
+def _equal_split(value, mask):
+    """Split a scalar equally over mask. Returns (per_planet, leftover) with
+    sum(per_planet) + leftover == value even when mask is empty."""
+    n = jnp.sum(mask.astype(jnp.float32))
+    has = n > 0
+    per = jnp.where(mask, jnp.where(has, value / jnp.maximum(n, 1.0), 0.0), 0.0)
+    return per, jnp.where(has, 0.0, value)
+
+
+def _fleet_ships_by_source(state, player_id):
+    """(MAX_PLANETS,) ships the player has in flight, grouped by launching planet."""
+    pid = player_id.astype(jnp.float32)
+    mine_f = (state.fleets[:, 1] == pid) & state.fleet_mask
+    ships = jnp.where(mine_f, state.fleets[:, 6], 0.0)
+    src_onehot = (
+        state.fleets[:, 5][:, None] == jnp.arange(MAX_PLANETS)[None, :]
+    ).astype(jnp.float32)
+    return ships @ src_onehot
+
+
+def compute_per_planet_reward_terms(prev_state, new_state, player_id, num_agents,
+                                     terminated, eliminated, arrivals):
+    """Per-planet decomposition of compute_reward_terms.
+
+    Returns (terms, shared_remainder):
+      terms — dict of (MAX_PLANETS,) arrays, same keys as compute_reward_terms
+      shared_remainder — scalar holding reward that had no attributable planet
+
+    Closure invariant (checked in tests/per_planet_reward_test.py): for every
+    key except r_step_penalty, summing over planets and adding shared_remainder
+    reproduces compute_reward_terms exactly. r_step_penalty is deliberately NOT
+    closed: every planet pays the full per-step cost, so each agent feels the
+    clock rather than a 1/N shard of it.
+    """
+    pid = player_id.astype(jnp.float32)
+    prev_owner, new_owner = prev_state.planets[:, 1], new_state.planets[:, 1]
+    mine_prev = (prev_owner == pid) & prev_state.planet_mask
+    mine_new = (new_owner == pid) & new_state.planet_mask
+
+    gained = (~mine_prev) & mine_new
+    lost = mine_prev & (~mine_new)
+    held = mine_prev & mine_new
+
+    # Sources may only hold credit if the player still owns them, so the reward
+    # lands on a planet that still has a live value trace to pay into.
+    delivered = delivered_ships_matrix(arrivals, player_id)
+    frac, unattr = capture_credit_fractions(delivered, held)
+
+    def to_sources(per_target):
+        return scatter_to_sources(per_target, frac, unattr)
+
+    remainder = jnp.float32(0.0)
+
+    # --- r_planet_count: +1 per capture to its sources, -1 to each planet lost
+    gain_src, rem = to_sources(gained.astype(jnp.float32))
+    remainder += PLANET_COUNT_COEF * rem
+    r_planet_count = PLANET_COUNT_COEF * (gain_src - lost.astype(jnp.float32))
+
+    # --- r_production: production arrives and departs with the planet
+    prod_prev, prod_new = prev_state.planets[:, 6], new_state.planets[:, 6]
+    prod_src, rem = to_sources(jnp.where(gained, prod_new, 0.0))
+    remainder += PRODUCTION_COEF * rem
+    r_production = PRODUCTION_COEF * (
+        prod_src
+        - jnp.where(lost, prod_prev, 0.0)
+        + jnp.where(held, prod_new - prod_prev, 0.0)
+    )
+
+    # --- r_denial: territory taken specifically from a live rival
+    was_enemy = (prev_owner != pid) & (prev_owner >= 0) & (prev_owner < num_agents.astype(jnp.float32))
+    captured_from_enemy = was_enemy & mine_new & new_state.planet_mask
+    denial_src, rem = to_sources(captured_from_enemy.astype(jnp.float32))
+    remainder += DENIAL_COEF * rem
+    r_denial = DENIAL_COEF * denial_src
+
+    # --- r_capture_value: size-weighted, on the target's PRE-capture stats
+    captured_value = prev_state.planets[:, 5] + 10.0 * prod_prev
+    cv_src, rem = to_sources(jnp.where(gained, captured_value, 0.0))
+    remainder += CAPTURE_VALUE_COEF * rem
+    r_capture_value = CAPTURE_VALUE_COEF * cv_src
+
+    # --- r_ship_events: planet garrisons regroup per planet, fleets per source.
+    # Booking a fleet's ships to its launching planet is what keeps a launch
+    # reward-neutral per planet, exactly as it is reward-neutral for the team.
+    ships_prev, ships_new = prev_state.planets[:, 5], new_state.planets[:, 5]
+    gained_ships_src, rem = to_sources(jnp.where(gained, ships_new, 0.0))
+    planet_ship_delta = (
+        gained_ships_src
+        - jnp.where(lost, ships_prev, 0.0)
+        + jnp.where(held, ships_new - ships_prev, 0.0)
+    )
+    fleet_ship_delta = (
+        _fleet_ships_by_source(new_state, player_id)
+        - _fleet_ships_by_source(prev_state, player_id)
+    )
+    idle_prod = jnp.where(held, prod_prev, 0.0)
+    ship_events = planet_ship_delta + fleet_ship_delta - idle_prod
+    remainder += SHIP_VALUE_COEF * rem / SHIP_VALUE_NORM
+    r_ship_events = SHIP_VALUE_COEF * (ship_events / SHIP_VALUE_NORM)
+
+    # --- r_step_penalty: every planet pays the clock in full (does not close)
+    r_step_penalty = -STEP_PENALTY * mine_prev.astype(jnp.float32)
+
+    # --- r_terminal: the value comes from the shared definition, only the
+    # attribution differs by branch.
+    bonus = jnp.where(
+        terminated,
+        compute_terminal_bonus(new_state, player_id, num_agents, eliminated),
+        0.0,
+    )
+    i_have_planets = jnp.sum(mine_new.astype(jnp.float32)) > 0.0
+
+    # elimination win -> the source planets whose fleets took the final enemy
+    # planet(s). Splits across simultaneous finishing captures, then across the
+    # sources of each, so massing on the last planet shares the pot.
+    n_final = jnp.sum(captured_from_enemy.astype(jnp.float32))
+    win_per_target = jnp.where(
+        captured_from_enemy, bonus / jnp.maximum(n_final, 1.0), 0.0
+    )
+    win_src, win_rem = to_sources(win_per_target)
+    # No finishing capture of ours this step (e.g. a third player landed the
+    # blow): fall back to an equal split over the planets we still hold.
+    win_fallback, win_fb_rem = _equal_split(bonus, held)
+    has_final = n_final > 0.0
+    elim_win_per = jnp.where(has_final, win_src, win_fallback)
+    elim_win_rem = jnp.where(has_final, win_rem, win_fb_rem)
+
+    # elimination loss -> the planets that fell on this very step, booked at the
+    # last timestep they were still ours.
+    elim_loss_per, elim_loss_rem = _equal_split(bonus, lost)
+    # timeout -> equal split over held planets, which is also the split
+    # proportional to _rank_score, since planet_count dominates it by 1e6.
+    timeout_per, timeout_rem = _equal_split(bonus, held)
+
+    elim_per = jnp.where(i_have_planets, elim_win_per, elim_loss_per)
+    elim_rem = jnp.where(i_have_planets, elim_win_rem, elim_loss_rem)
+    r_terminal = jnp.where(eliminated, elim_per, timeout_per)
+    remainder += jnp.where(eliminated, elim_rem, timeout_rem)
+
+    terms = {
+        "r_ship_events": r_ship_events,
+        "r_planet_count": r_planet_count,
+        "r_production": r_production,
+        "r_denial": r_denial,
+        "r_capture_value": r_capture_value,
+        "r_step_penalty": r_step_penalty,
+        "r_terminal": r_terminal,
+    }
+    return terms, remainder
+
+
+def compute_per_planet_reward(prev_state, new_state, player_id, num_agents,
+                               terminated, eliminated, arrivals):
+    """(MAX_PLANETS,) per-planet reward, plus the unattributable scalar."""
+    terms, remainder = compute_per_planet_reward_terms(
+        prev_state, new_state, player_id, num_agents, terminated, eliminated, arrivals
+    )
+    total = terms[REWARD_TERM_KEYS[0]]
+    for k in REWARD_TERM_KEYS[1:]:
+        total = total + terms[k]
+    return total, remainder
+
+
+def compute_all_players_per_planet_rewards(prev_state, new_state, num_agents,
+                                            terminated, eliminated, arrivals):
+    """(MAX_AGENTS, MAX_PLANETS) per-planet rewards and (MAX_AGENTS,) remainders,
+    zeroed on inactive player slots.
+
+    The remainder is already FOLDED INTO per_planet, split equally over the
+    planets the player owned at prev_state, so the per-planet rewards sum to the
+    team reward (up to r_step_penalty, which every planet pays in full). It is
+    returned as well purely so the unattributable fraction can be logged — if it
+    grows, the attribution is losing its grip and that should be visible.
+    """
+    all_player_ids = jnp.arange(MAX_AGENTS)
+
+    def one_player(pid):
+        total, rem = compute_per_planet_reward(
+            prev_state, new_state, pid, num_agents, terminated, eliminated, arrivals
+        )
+        mine_prev = (
+            prev_state.planets[:, 1] == pid.astype(jnp.float32)
+        ) & prev_state.planet_mask
+        share, _ = _equal_split(rem, mine_prev)
+        return total + share, rem
+
+    per_planet, remainder = jax.vmap(one_player)(all_player_ids)
+    is_active_player = all_player_ids < num_agents
+    per_planet = jnp.where(is_active_player[:, None], per_planet, 0.0)
+    remainder = jnp.where(is_active_player, remainder, 0.0)
+    return per_planet, remainder

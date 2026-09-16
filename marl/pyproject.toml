@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orbitwars-marl"
 version = "0.2.0"
-description = "MAPPO multi-agent RL for OrbitWars: per-planet agents with source self-attention and COMA counterfactual credit"
+description = "MAPPO multi-agent RL for OrbitWars: per-planet agents with source self-attention and per-planet reward attribution"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
 

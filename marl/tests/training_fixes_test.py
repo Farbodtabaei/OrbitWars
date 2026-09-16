@@ -66,8 +66,6 @@ def build_model_and_params(rng):
         jnp.zeros((MAX_PLANETS, 2 * hidden_dim)),   # selected_embedding is now 2H wide
         jnp.zeros((MAX_PLANETS,), dtype=bool),
         jnp.zeros((MAX_PLANETS,), dtype=bool),      # source_active_mask
-        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),  # sampled_cand_slot
-        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),  # ship_action
         method=model.init_all,
     )
     return model, params
@@ -84,7 +82,7 @@ def make_real_batch(model, params, rng):
     return Transition(
         candidate_features=td["candidate_features"],
         candidate_mask=td["candidate_mask"],
-        capture_legal_mask=td["capture_legal_mask"],
+        capture_sufficiency=td["capture_sufficiency"],
         # Effective candidate set realized by the rollout claim scan, and the
         # realized ship-action legality mask. PPO must replay both verbatim or
         # the ratio is off-policy from epoch 0. ship_action_mask replaces the
@@ -95,12 +93,12 @@ def make_real_batch(model, params, rng):
         sampled_cand_slot=td["sampled_cand_slot"],
         ship_action=td["ship_action"],
         is_active_agent=td["is_active_agent"],
+        is_agent_alive=td["is_agent_alive"],
         ship_action_mask=td["ship_action_mask"],
         old_log_prob=td["old_log_prob"],
         old_value=td["old_value"],
-        old_coma_adv=td["old_coma_adv"],
         sampled_tgt_is_mine=td["sampled_tgt_is_mine"],
-        reward=jnp.zeros(MAX_AGENTS),
+        reward=jnp.zeros((MAX_AGENTS, MAX_PLANETS)),
         done=jnp.zeros(MAX_AGENTS, dtype=bool),
     )
 
@@ -116,9 +114,9 @@ def test_masked_advantage_normalization():
     print("\n=== Finding 2/4: advantage normalization uses ACTIVE samples only ===")
     # Active samples have advantages {10, 20}; dead samples carry garbage that
     # must NOT enter the statistics.
-    adv = jnp.array([10.0, 20.0, -1000.0, 500.0])
-    mask = jnp.array([True, True, False, False])
-    out = normalize_advantages_masked(adv, mask)
+    adv = jnp.array([[10.0], [20.0], [-1000.0], [500.0]])
+    mask = jnp.array([[True], [True], [False], [False]])
+    out = normalize_advantages_masked(adv, mask)[:, 0]
 
     active_vals = jnp.array([10.0, 20.0])
     expected_mean = jnp.mean(active_vals)
@@ -139,11 +137,12 @@ def test_value_loss_raw_scale(model, params):
     print("\n=== Finding 1: value_loss is raw-scale (large returns -> large loss) ===")
     rng = jax.random.PRNGKey(1)
     batch = make_real_batch(model, params, rng)
-    adv = jnp.zeros((MAX_AGENTS, MAX_PLANETS))  # zero policy loss -> isolate value/q loss
+    adv = jnp.zeros((MAX_AGENTS, MAX_PLANETS))  # zero policy loss -> isolate value loss
 
-    # Two active real players; give them small vs large raw returns.
-    small_ret = jnp.array([5.0, 5.0, 0.0, 0.0])
-    large_ret = jnp.array([50.0, 50.0, 0.0, 0.0])
+    # Two active real players; give every owned planet a small vs large raw return.
+    alive = batch.is_agent_alive.astype(jnp.float32)
+    small_ret = 5.0 * alive
+    large_ret = 50.0 * alive
 
     _, info_small = ppo_loss(model, params, batch, adv, small_ret)
     _, info_large = ppo_loss(model, params, batch, adv, large_ret)
@@ -170,13 +169,13 @@ def test_dead_slots_masked(model, params):
 
     # A batch of ONLY dead samples must yield ~zero loss (all terms masked).
     dead_batch = jax.tree_util.tree_map(lambda x: x[NUM_AGENTS_PER_GAME:], batch)
-    adv = jnp.zeros((MAX_AGENTS - NUM_AGENTS_PER_GAME, MAX_PLANETS))
-    ret = jnp.array([50.0, 50.0])  # large returns; must NOT create value/q loss
+    n_dead = MAX_AGENTS - NUM_AGENTS_PER_GAME
+    adv = jnp.zeros((n_dead, MAX_PLANETS))
+    ret = jnp.full((n_dead, MAX_PLANETS), 50.0)  # large returns; must NOT create loss
     loss, info = ppo_loss(model, params, dead_batch, adv, ret)
-    check("all-dead batch has ~zero total loss (value + q loss masked out)",
-          abs(float(loss)) < 1e-6 and abs(float(info["value_loss"])) < 1e-6
-          and abs(float(info["q_loss"])) < 1e-6,
-          f"total={float(loss)}, value_loss={float(info['value_loss'])}, q_loss={float(info['q_loss'])}")
+    check("all-dead batch has ~zero total loss (value loss masked out)",
+          abs(float(loss)) < 1e-6 and abs(float(info["value_loss"])) < 1e-6,
+          f"total={float(loss)}, value_loss={float(info['value_loss'])}")
 
 
 def test_ppo_update_no_nan(model, params):
@@ -185,13 +184,10 @@ def test_ppo_update_no_nan(model, params):
     batch = make_real_batch(model, params, rng)
     optimizer = optax.adam(3e-4)
     opt_state = optimizer.init(params)
-    # ppo_update_step now takes the TEAM GAE advantage (BATCH,) and the
-    # per-planet COMA advantage (BATCH, MAX_PLANETS) separately; it blends
-    # them internally (mappo.blend_advantages).
-    coma_adv = jax.random.normal(jax.random.PRNGKey(4), (MAX_AGENTS, MAX_PLANETS))
-    team_adv = jax.random.normal(jax.random.PRNGKey(5), (MAX_AGENTS,))
-    ret = jnp.array([12.0, -8.0, 0.0, 0.0])
-    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, team_adv, coma_adv, ret)
+    # Per-planet advantages and returns, both (BATCH, MAX_PLANETS).
+    adv = jax.random.normal(jax.random.PRNGKey(4), (MAX_AGENTS, MAX_PLANETS))
+    ret = jax.random.normal(jax.random.PRNGKey(5), (MAX_AGENTS, MAX_PLANETS)) * 10.0
+    new_params, _, info = ppo_update_step(model, params, opt_state, optimizer, batch, adv, ret)
     all_finite = all(
         bool(jnp.all(jnp.isfinite(leaf)))
         for leaf in jax.tree_util.tree_leaves(new_params)

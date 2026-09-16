@@ -10,8 +10,8 @@ Two signals here target the two design questions on the cooperation upgrade:
     planet of the SAME player — counted WITHIN a step (restricted to fleets
     that actually CO-ARRIVE, since the ledger deliberately permits sequenced
     launches at one target) and ACROSS steps against fleets already in flight.
-    This is exactly the non-cooperative behavior the claim ledger and COMA
-    per-planet credit are meant to suppress -> a hard metric to replace
+    This is exactly the non-cooperative behavior the claim ledger and per-planet
+    reward attribution are meant to suppress -> a hard metric to replace
     eyeballing replays. Co-arrival is reported both the way the ledger sees it
     (bucketed) and exactly, so the ledger's boundary blind spot is measured
     rather than assumed small. Co-arriving fleets are then split by JOINT
@@ -93,7 +93,7 @@ def compute_double_targeting(sampled_target_idx, sampled_bucket, sampled_eta,
     one of the three), because they are per-launch predicates rather than a
     (1 - 1/c) share over a non-transitive relation. They are also the metrics to read
     when same_window_exact rises: a rise concentrated in co_massing is the ledger and
-    COMA working, a rise in co_overkill is the failure the ledger is supposed to stop.
+    per-planet credit working, a rise in co_overkill is the failure the ledger stops.
 
     Why the same-target count is split three ways. Counting only same-step
     duplicates (the original behaviour) badly under-reports real piling: the

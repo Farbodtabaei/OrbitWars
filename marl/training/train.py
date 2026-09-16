@@ -21,11 +21,13 @@ import wandb
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from training.config import MAX_AGENTS, MAX_PLANETS, NUM_FEATURES, MAX_VISIBLE_TARGETS, FORECAST_STEPS, LARGE_TARGET_SHIP_THRESHOLD, SHIP_ACTION_CAPTURE
-from engine.orbit_wars_jax import init_game_state_jax, Configuration, step_game
+from engine.orbit_wars_jax import init_game_state_jax, Configuration
 from models.policy_network import ActorCritic, TRUNK_HIDDEN
 from training.rollout import act_for_all_players
+from training.attribution import step_with_arrivals
 from training.reward import (
-    compute_all_player_rewards, is_elimination_terminal, REWARD_TERM_KEYS,
+    compute_all_player_rewards, compute_all_players_per_planet_rewards,
+    is_elimination_terminal, REWARD_TERM_KEYS,
 )
 from physics.forecast import run_discounted_forecast
 from training.mappo import Transition, compute_gae, ppo_update_step
@@ -37,10 +39,10 @@ from training.metrics import compute_double_targeting, compute_termination_stats
 NUM_ENVS = 64
 ROLLOUT_STEPS = 128
 PPO_EPOCHS = 4
-NUM_MINIBATCHES = 128  # 8 -> 64 (OOM fix) -> 128: halves PPO backward peak so the
-                       # COMA-critic graph fits without XLA rematerialization
-                       # (which had ballooned iter time ~3x). Numerically identical
-                       # math, just finer gradient batching.
+NUM_MINIBATCHES = 128  # 8 -> 64 (OOM fix) -> 128 to keep the PPO backward peak
+                       # in memory. The per-planet critic that replaced the
+                       # counterfactual Q-head is ~10x smaller, so this could
+                       # likely come back down; left alone until measured.
 LEARNING_RATE = 3e-4
 NUM_ITERATIONS = 400
 EPISODE_STEPS = 500
@@ -85,21 +87,18 @@ def build_model_and_params(rng):
     hidden_dim = TRUNK_HIDDEN[-1]
     dummy_candidate_features = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS, NUM_FEATURES))
     dummy_candidate_mask = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
-    dummy_capture_legal_mask = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
+    dummy_capture_sufficiency = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
     dummy_pooled_summary = jnp.zeros((2 * NUM_FEATURES,))
     # selected_embedding is now 2*hidden_dim wide: trunk embedding concatenated
     # with the attended source-context (see ActorCritic.__call__).
     dummy_selected_embedding = jnp.zeros((MAX_PLANETS, 2 * hidden_dim))
-    dummy_capture_legal = jnp.zeros((MAX_PLANETS,), dtype=bool)
+    dummy_capture_sufficiency = jnp.zeros((MAX_PLANETS,), dtype=bool)
     dummy_source_active_mask = jnp.zeros((MAX_PLANETS,), dtype=bool)
-    dummy_sampled_cand_slot = jnp.zeros((MAX_PLANETS,), dtype=jnp.int32)
-    dummy_ship_action = jnp.zeros((MAX_PLANETS,), dtype=jnp.int32)
 
     params = model.init(
         rng,
-        dummy_candidate_features, dummy_candidate_mask, dummy_capture_legal_mask, dummy_pooled_summary,
-        dummy_selected_embedding, dummy_capture_legal, dummy_source_active_mask,
-        dummy_sampled_cand_slot, dummy_ship_action,
+        dummy_candidate_features, dummy_candidate_mask, dummy_capture_sufficiency, dummy_pooled_summary,
+        dummy_selected_embedding, dummy_capture_sufficiency, dummy_source_active_mask,
         method=model.init_all,
     )
     return model, params
@@ -270,7 +269,12 @@ def step_one_env(model, params, state, rng):
         model, params, state, num_agents, act_rng, forecast_instability, forecast_fleet_loss_risk
     )
 
-    raw_next_state, engine_rewards, engine_terminated, info = step_game(state, action_blocks, step_rng)
+    # step_with_arrivals, not step_game: identical physics (asserted bit-for-bit in
+    # tests/attribution_test.py), but it hands back the arrival matrix the engine
+    # discards, which is what makes per-source-planet reward attribution possible.
+    raw_next_state, engine_rewards, engine_terminated, arrivals = step_with_arrivals(
+        state, action_blocks, step_rng
+    )
 
     large_attempted, large_flips_neutral, large_flips_opponent = _compute_capture_stats(
         state, raw_next_state, action_blocks, transition_data, num_agents
@@ -280,26 +284,32 @@ def step_one_env(model, params, state, rng):
     max_steps_reached = raw_next_state.step >= raw_next_state.episode_steps
     terminated = engine_terminated | elimination | max_steps_reached
 
+    # Team scalar (logging + the per-term W&B panels) and the per-planet
+    # decomposition PPO actually trains on. tests/per_planet_reward_test.py
+    # asserts the second sums back to the first.
     rewards, reward_terms = compute_all_player_rewards(
         state, raw_next_state, num_agents, terminated, elimination
+    )
+    per_planet_rewards, unattributed = compute_all_players_per_planet_rewards(
+        state, raw_next_state, num_agents, terminated, elimination, arrivals
     )
 
     def make_transition(player_idx):
         return Transition(
             candidate_features=transition_data["candidate_features"][player_idx],
             candidate_mask=transition_data["candidate_mask"][player_idx],
-            capture_legal_mask=transition_data["capture_legal_mask"][player_idx],
+            capture_sufficiency=transition_data["capture_sufficiency"][player_idx],
             target_mask=transition_data["target_mask"][player_idx],
             pooled_summary=transition_data["pooled_summary"][player_idx],
             sampled_cand_slot=transition_data["sampled_cand_slot"][player_idx],
             ship_action=transition_data["ship_action"][player_idx],
             is_active_agent=transition_data["is_active_agent"][player_idx],
+            is_agent_alive=transition_data["is_agent_alive"][player_idx],
             ship_action_mask=transition_data["ship_action_mask"][player_idx],
             old_log_prob=transition_data["old_log_prob"][player_idx],
             old_value=transition_data["old_value"][player_idx],
-            old_coma_adv=transition_data["old_coma_adv"][player_idx],
             sampled_tgt_is_mine=transition_data["sampled_tgt_is_mine"][player_idx],
-            reward=rewards[player_idx],
+            reward=per_planet_rewards[player_idx],
             done=terminated,
         )
 
@@ -319,6 +329,14 @@ def step_one_env(model, params, state, rng):
         terminated, elimination, raw_next_state.step, raw_next_state.episode_steps
     )
     step_metrics = {
+        # Reward that no source planet could be held responsible for, already
+        # split equally over the player's planets. If this climbs, the structural
+        # attribution is degrading into a shared reward and the whole per-planet
+        # credit story is quietly weakening — so it is logged, not assumed small.
+        "unattributed_reward": jnp.sum(jnp.abs(unattributed)),
+        # Its denominator, logged beside it: a share is unreadable without the
+        # population it is a share OF.
+        "abs_team_reward": jnp.sum(jnp.abs(rewards)),
         "large_attempted": large_attempted,
         "large_flips_neutral": large_flips_neutral,
         "large_flips_opponent": large_flips_opponent,
@@ -418,25 +436,31 @@ def bootstrap_values(model, params, states):
         _, transition_data = act_for_all_players(
             model, params, state, num_agents, rng, forecast_instability, forecast_fleet_loss_risk
         )
-        return transition_data["old_value"]
+        # The alive mask comes back too: the last step's GAE needs to know which
+        # planets are still ours after the window, or it would bootstrap a
+        # planet that has already changed hands.
+        return transition_data["old_value"], transition_data["is_agent_alive"]
 
     return jax.vmap(value_for_env)(states)
 
 
-def compute_all_gae(rollout: Transition, final_values):
-    rewards = rollout.reward
-    values = rollout.old_value
-    dones = rollout.done
+def compute_all_gae(rollout: Transition, final_values, final_alive):
+    """Per-planet GAE. Leaves are (ROLLOUT_STEPS, NUM_ENVS, MAX_AGENTS, MAX_PLANETS);
+    compute_gae wants time first, so vmap over (env, player) and move the axes."""
+    alive = rollout.is_agent_alive
+    # Planet i's trace continues into t+1 only if it is still ours there. The
+    # final entry comes from the bootstrap state, past the end of the window.
+    alive_next = jnp.concatenate([alive[1:], final_alive[None]], axis=0)
 
-    r_t = jnp.moveaxis(rewards, 0, -1)
-    v_t = jnp.moveaxis(values, 0, -1)
-    d_t = jnp.moveaxis(dones, 0, -1)
+    to_ep = lambda x: jnp.moveaxis(x, 0, 2)   # (T,E,A,P) -> (E,A,T,P)
+    r_t, v_t, an_t = to_ep(rollout.reward), to_ep(rollout.old_value), to_ep(alive_next)
+    d_t = jnp.moveaxis(rollout.done, 0, -1)   # (T,E,A) -> (E,A,T)
 
-    gae_fn = jax.vmap(jax.vmap(compute_gae, in_axes=(0, 0, 0, 0)), in_axes=(0, 0, 0, 0))
-    adv_t, ret_t = gae_fn(r_t, v_t, d_t, final_values)
+    gae_fn = jax.vmap(jax.vmap(compute_gae, in_axes=(0, 0, 0, 0, 0)), in_axes=(0, 0, 0, 0, 0))
+    adv_t, ret_t = gae_fn(r_t, v_t, an_t, d_t, final_values)
 
-    advantages = jnp.moveaxis(adv_t, -1, 0)
-    returns = jnp.moveaxis(ret_t, -1, 0)
+    advantages = jnp.moveaxis(adv_t, 2, 0)
+    returns = jnp.moveaxis(ret_t, 2, 0)
     return advantages, returns
 
 
@@ -445,8 +469,8 @@ def flatten_batch(rollout: Transition, advantages, returns):
         return x.reshape((-1,) + x.shape[3:])
 
     flat_rollout = jax.tree_util.tree_map(flatten_leaf, rollout)
-    flat_advantages = advantages.reshape(-1)
-    flat_returns = returns.reshape(-1)
+    flat_advantages = flatten_leaf(advantages)
+    flat_returns = flatten_leaf(returns)
     return flat_rollout, flat_advantages, flat_returns
 
 
@@ -461,19 +485,13 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
     """
     def train_step(params, opt_state, states, rngs, shuffle_rng):
         states, rollout, rngs, rollout_metrics = collect_rollout(model, params, states, rngs)
-        final_values = bootstrap_values(model, params, states)
-        advantages, returns = compute_all_gae(rollout, final_values)
+        final_values, final_alive = bootstrap_values(model, params, states)
+        advantages, returns = compute_all_gae(rollout, final_values, final_alive)
 
-        flat_rollout, flat_team_adv, flat_returns = flatten_batch(rollout, advantages, returns)
-        # The policy advantage BLENDS both signals (see mappo.blend_advantages):
-        #   flat_team_adv          (BATCH,)              — GAE, carries the reward
-        #   flat_rollout.old_coma_adv (BATCH, MAX_PLANETS) — per-planet credit
-        # Previously only the COMA term was used, which left the actor with no
-        # reward term in its gradient at all — just a difference between two
-        # outputs of a Q head regressing a whole-team 500-step return, rescaled
-        # to unit variance. Both are normalized then mixed inside
-        # ppo_update_step.
-        flat_coma_adv = flat_rollout.old_coma_adv
+        # (BATCH, MAX_PLANETS): every planet carries its own advantage from its own
+        # attributed reward trace, so the clipped surrogate weights each source
+        # planet's ratio by what that planet actually accomplished.
+        flat_rollout, flat_advantages, flat_returns = flatten_batch(rollout, advantages, returns)
 
         batch_size = flat_returns.shape[0]
         minibatch_size = batch_size // num_minibatches
@@ -486,12 +504,10 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
                 params, opt_state = carry
                 idx = jax.lax.dynamic_slice_in_dim(perm, mb_i * minibatch_size, minibatch_size)
                 mb_transitions = jax.tree_util.tree_map(lambda x: x[idx], flat_rollout)
-                mb_team_adv = flat_team_adv[idx]
-                mb_coma_adv = flat_coma_adv[idx]
+                mb_adv = flat_advantages[idx]
                 mb_ret = flat_returns[idx]
                 params, opt_state, info = ppo_update_step(
-                    model, params, opt_state, optimizer, mb_transitions,
-                    mb_team_adv, mb_coma_adv, mb_ret
+                    model, params, opt_state, optimizer, mb_transitions, mb_adv, mb_ret
                 )
                 return (params, opt_state), info
 
@@ -686,7 +702,7 @@ def train():
             # to 1.0 and there is no clamp hiding in the split.
             #
             # HOW TO READ A RISE IN same_window_double_frac: massing_share up and
-            # overkill_share down is the ledger and COMA working as designed — more
+            # overkill_share down is the ledger and per-planet credit working — more
             # fleets landing together because neither could take the target alone.
             # overkill_share up is the failure. joint_insufficient_share up is a third
             # thing entirely, neither cooperation nor overkill but wasted aggression: a
@@ -708,7 +724,7 @@ def train():
             # AFTER the action was chosen; mean_distinct_sizes near 1.0 (against
             # mean_legal_ship_actions of 2-3) meant the head was choosing among outcomes
             # it could not distinguish, so the entropy bonus pushed toward uniform over
-            # duplicates and COMA split credit across identical consequences. The floor is
+            # duplicates while identical consequences earned identical credit. The floor is
             # now a LEGALITY condition on each action's own size (no round-up anywhere),
             # so these should sit close together. Pre-repair: 1.606 distinct of 2.243
             # legal, ship_action_alias_frac_foreign 0.765.
@@ -841,11 +857,19 @@ def train():
                 "total_loss": float(mean_info["total_loss"]),
                 "policy_loss": float(mean_info["policy_loss"]),
                 "value_loss": float(mean_info["value_loss"]),
-                "q_loss": float(mean_info["q_loss"]),
                 "entropy": float(mean_info["entropy"]),
                 "mean_reward": mean_reward,
                 **reward_term_means,
                 "reward_decomp_residual": reward_decomp_residual,
+                # Reward the per-planet attribution could not pin on a source
+                # planet, and the |reward| it is a share of. Both raw, so a move
+                # in the share can be read as numerator or denominator.
+                "unattributed_reward_abs": float(jnp.sum(rollout_metrics["unattributed_reward"])),
+                "abs_team_reward": float(jnp.sum(rollout_metrics["abs_team_reward"])),
+                "unattributed_reward_share": float(
+                    jnp.sum(rollout_metrics["unattributed_reward"])
+                    / jnp.maximum(jnp.sum(rollout_metrics["abs_team_reward"]), 1e-6)
+                ),
                 "iteration_time_s": elapsed,
                 "ship_action_half_frac": float(ship_action_counts[0] / total_active),
                 "ship_action_all_frac": float(ship_action_counts[1] / total_active),

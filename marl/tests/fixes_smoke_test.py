@@ -46,7 +46,7 @@ from features.vision import (
 from features.pairwise_features import compute_pairwise_features
 from training.mappo import (
     Transition, compute_ship_action_mask, recompute_log_probs_and_value,
-    blend_advantages, normalize_advantages_masked, ppo_update_step, COMA_LAMBDA,
+    normalize_advantages_masked, ppo_update_step,
 )
 from training.metrics import compute_double_targeting
 from training.config import (
@@ -122,8 +122,6 @@ def build_model_and_params(rng):
         jnp.zeros((MAX_PLANETS, 2 * h)),
         jnp.zeros((MAX_PLANETS,), dtype=bool),
         jnp.zeros((MAX_PLANETS,), dtype=bool),
-        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),
-        jnp.zeros((MAX_PLANETS,), dtype=jnp.int32),
         method=model.init_all,
     )
     return model, params
@@ -144,13 +142,18 @@ def to_transition(data):
     """transition_data carries extra diagnostic keys; keep only Transition
     fields and supply the two the env owns."""
     fields = {k: data[k] for k in Transition._fields if k in data}
-    fields["reward"] = jnp.float32(0.0)
+    fields["reward"] = jnp.zeros((MAX_PLANETS,))
     fields["done"] = jnp.bool_(False)
     return Transition(**fields)
 
 
 class FakeState(NamedTuple):
     planets: jnp.ndarray
+    planet_mask: jnp.ndarray = None
+
+    @classmethod
+    def of(cls, planets):
+        return cls(planets, jnp.ones(planets.shape[0], dtype=bool))
 
 
 def warm_up(model, params, state, rng, probe_rng):
@@ -231,7 +234,7 @@ def test_ratio_invariant(model, params, state, rng):
 
     data = rollout_one(model, params, state, 0, rng)
     t = to_transition(data)
-    new_lp, new_v, entropy, q_chosen = recompute_log_probs_and_value(model, params, t)
+    new_lp, new_v, entropy = recompute_log_probs_and_value(model, params, t)
 
     active = data["is_active_agent"]
     n_active = int(jnp.sum(active))
@@ -260,9 +263,11 @@ def test_ratio_invariant(model, params, state, rng):
 
     check("inactive planets carry log_prob exactly 0",
           float(jnp.max(jnp.abs(jnp.where(active, 0.0, data["old_log_prob"])))) == 0.0)
-    check("recomputed value / entropy / q_chosen are all finite",
-          bool(jnp.isfinite(new_v) & jnp.all(jnp.isfinite(entropy))
-               & jnp.all(jnp.isfinite(q_chosen))))
+    check("recomputed per-planet value / entropy are all finite",
+          bool(jnp.all(jnp.isfinite(new_v)) & jnp.all(jnp.isfinite(entropy))))
+    check("recomputed V_i matches the stored V_i on owned planets (ratio's value twin)",
+          float(jnp.max(jnp.where(data["is_agent_alive"],
+                                  jnp.abs(new_v - data["old_value"]), 0.0))) < 1e-4)
     return data
 
 
@@ -706,22 +711,27 @@ def _cum_with_arrival(step, ships, n_planets=2, tgt=1):
 
 
 def test_windowed_requirement():
-    print("\n=== E. Requirement counts only arrivals near OUR eta ===")
-    print("    Pre-fix, both sides were summed over the whole 100-step horizon:")
-    print("    a friendly fleet due 80 steps later cancelled the requirement")
-    print("    (-> send 1 ship), and a busy lane inflated it past the garrison")
-    print("    (-> dump the whole garrison).")
+    print("\n=== E. Requirement counts arrivals by ORDER, not by proximity ===")
+    print("    Two regressions, in sequence. First, both sides were summed over the")
+    print("    whole 100-step horizon: a friendly fleet due 80 steps later cancelled")
+    print("    the requirement (-> send 1 ship) and a busy lane inflated it past the")
+    print("    garrison (-> dump everything). The +-8 window that replaced it was")
+    print("    still wrong in a way the engine test caught: combat resolves per STEP,")
+    print("    so a fleet landing even ONE step after ours cannot fight for us or")
+    print("    against us. Only same-step arrivals pool with us; earlier ones have")
+    print("    already fought the planet.")
 
     # Neutral target with 50 ships, production 5 (must NOT be projected to grow).
+    ME = jnp.int32(0)
     planets = jnp.zeros((2, 7), dtype=jnp.float32)
     planets = planets.at[1, 1].set(-1.0).at[1, 5].set(50.0).at[1, 6].set(5.0)
-    st = FakeState(planets=planets)
+    st = FakeState.of(planets)
     cand = jnp.array([[1]], dtype=jnp.int32)
     eta = jnp.array([[5.0]], dtype=jnp.float32)
     zero = arrival_cumulative(jnp.zeros((2, HORIZON_STEPS + 1), dtype=jnp.float32))
 
     def req(fc, ec):
-        r, rg, fw = compute_required_to_take(st, cand, fc, ec, eta)
+        r, rg, fw = compute_required_to_take(st, ME, cand, fc, ec, eta)
         return float(r[0, 0]), float(rg[0, 0]), float(fw[0, 0])
 
     base, base_gross, _ = req(zero, zero)
@@ -734,71 +744,68 @@ def test_windowed_requirement():
           far == base and far_credit == 0.0,
           f"required={far} (baseline {base}), credit={far_credit}")
 
-    near, _, near_credit = req(_cum_with_arrival(6, 1000.0), zero)
-    check("POS CONTROL: the same fleet landing at step 6 DOES give credit "
+    late, _, late_credit = req(_cum_with_arrival(6, 1000.0), zero)
+    check("nor does one landing at step 6 -- ONE step after us is still after us",
+          late == base and late_credit == 0.0,
+          f"required={late} (baseline {base}), credit={late_credit}")
+
+    same, _, same_credit = req(_cum_with_arrival(5, 1000.0), zero)
+    check("POS CONTROL: the same fleet landing in OUR step (5) gives credit "
           "-> requirement floors at 1",
-          near == 1.0 and near_credit == 1000.0,
-          f"required={near}, credit={near_credit}")
+          same == 1.0 and same_credit == 1000.0,
+          f"required={same}, credit={same_credit}")
+
+    early, _, early_credit = req(_cum_with_arrival(3, 1000.0), zero)
+    check("POS CONTROL: a friendly fleet landing at step 3 takes the neutral "
+          "before us, so nothing is left to beat",
+          early == 1.0 and early_credit == 1000.0,
+          f"required={early}, credit={early_credit}")
 
     _, gross_far, _ = req(zero, _cum_with_arrival(90, 400.0))
     check("NEG CONTROL: an ENEMY fleet landing at step 90 does not inflate "
           "the requirement either",
           gross_far == base_gross, f"gross={gross_far} (baseline {base_gross})")
 
-    _, gross_near, _ = req(zero, _cum_with_arrival(6, 400.0))
-    check("POS CONTROL: an enemy fleet landing at step 6 DOES inflate it",
-          gross_near == base_gross + 400.0,
-          f"gross={gross_near} (baseline {base_gross})")
+    _, gross_late, _ = req(zero, _cum_with_arrival(6, 400.0))
+    check("NEG CONTROL: an enemy fleet landing at step 6 cannot defend against "
+          "a fleet that resolved at step 5",
+          gross_late == base_gross, f"gross={gross_late} (baseline {base_gross})")
+
+    _, gross_same, _ = req(zero, _cum_with_arrival(5, 400.0))
+    check("POS CONTROL: an enemy fleet landing in OUR step DOES inflate it "
+          "(same-step arrivals cancel 1:1)",
+          gross_same == base_gross + 400.0,
+          f"gross={gross_same} (baseline {base_gross})")
+
+    _, gross_early, _ = req(zero, _cum_with_arrival(3, 30.0))
+    check("an enemy fleet landing at step 3 ATTACKS the neutral instead of "
+          "garrisoning it: 50 - 30 = 20 left, so we need 21",
+          gross_early == 21.0, f"gross={gross_early} (baseline {base_gross})")
+
+    # Third regression: earlier arrivals were POOLED into a net, which let a
+    # friendly fleet cancel an enemy one that it never actually meets. They land on
+    # different steps and each fights the planet alone, so the order is the whole
+    # answer -- and getting it wrong UNDER-sent, unlike the two above.
+    both, _, _ = req(_cum_with_arrival(2, 20.0), _cum_with_arrival(3, 45.0))
+    check("ally 20 at step 2 then enemy 45 at step 3, on a neutral 50: the ally "
+          "leaves 30, the enemy takes it with 15 and it grows to 25, so we need 26 "
+          "(pooling them netted to zero and asked for 1 ship)",
+          both == 26.0, f"required={both}")
+
+    fell_early, _, _ = req(zero, _cum_with_arrival(1, 60.0))
+    fell_late, _, _ = req(zero, _cum_with_arrival(4, 60.0))
+    check("a neutral the enemy takes EARLY has produced longer than one they take "
+          "late (31 vs 16), so the requirement is dated from the step it fell",
+          fell_early == 31.0 and fell_late == 16.0,
+          f"took@1 -> {fell_early}, took@4 -> {fell_late}")
 
     # Enemy-owned target: growth during flight must still be projected.
     planets_e = planets.at[1, 1].set(1.0)
-    st_e = FakeState(planets=planets_e)
-    r_e, _, _ = compute_required_to_take(st_e, cand, zero, zero, eta)
+    st_e = FakeState.of(planets_e)
+    r_e, _, _ = compute_required_to_take(st_e, ME, cand, zero, zero, eta)
     check("NEG CONTROL: an OWNED (enemy) target still grows during flight "
           "(50 + 5*5 + 1 = 76)",
           float(r_e[0, 0]) == 76.0, f"required={float(r_e[0, 0])}")
-
-
-# ============================================================
-# F. Advantage blending keeps the reward signal
-# ============================================================
-def test_blend_advantages():
-    print("\n=== F. Blended advantage is dominated by the reward-bearing term ===")
-    print("    The regression being fixed: the actor's advantage was the COMA")
-    print("    residual ALONE, which carries no reward term at all.")
-    rng = jax.random.PRNGKey(0)
-    k1, k2 = jax.random.split(rng)
-    B, P = 256, MAX_PLANETS
-    team = jax.random.normal(k1, (B,)) * 3.0
-    coma = jax.random.normal(k2, (B, P)) * 0.01     # near-zero residual, as measured
-    mask = jnp.ones((B, P), dtype=bool)
-
-    blended = blend_advantages(team, coma, mask)
-    team_b = jnp.broadcast_to(team[:, None], (B, P)).reshape(-1)
-    corr = float(jnp.corrcoef(jnp.stack([blended.reshape(-1), team_b]))[0, 1])
-    check("corr(blended, team GAE) > 0.9 -> the reward signal survives blending",
-          corr > 0.9, f"corr={corr:.4f} (theory: 1/sqrt(1+lam^2)="
-                      f"{1.0 / (1.0 + COMA_LAMBDA ** 2) ** 0.5:.4f})")
-
-    zero_coma = blend_advantages(team, jnp.zeros_like(coma), mask)
-    ref = normalize_advantages_masked(jnp.broadcast_to(team[:, None], (B, P)), mask)
-    check("coma == 0 reduces EXACTLY to the normalized team advantage",
-          float(jnp.max(jnp.abs(zero_coma - ref))) < 1e-5,
-          f"max_diff={float(jnp.max(jnp.abs(zero_coma - ref))):.3e}")
-
-    only_coma = blend_advantages(jnp.zeros_like(team), coma, mask)
-    check(f"team == 0 leaves std ~= COMA_LAMBDA ({COMA_LAMBDA}) -> lam is a real "
-          "mixing ratio, not a raw-scale accident",
-          abs(float(jnp.std(only_coma)) - COMA_LAMBDA) < 0.02,
-          f"std={float(jnp.std(only_coma)):.4f}")
-
-    # NEG CONTROL: scaling raw COMA up 1000x must NOT change the mix, because
-    # each term is standardized before blending.
-    big = blend_advantages(team, coma * 1000.0, mask)
-    corr_big = float(jnp.corrcoef(jnp.stack([big.reshape(-1), team_b]))[0, 1])
-    check("NEG CONTROL: 1000x raw COMA scale does not shift the mix "
-          "(pre-normalized)",
-          abs(corr_big - corr) < 1e-3, f"corr={corr_big:.4f} vs {corr:.4f}")
 
 
 # ============================================================
@@ -812,15 +819,15 @@ def test_dead_slot(model, params, state, rng):
           f"n_active={int(jnp.sum(active))}")
     check("dead slot log_probs are all exactly 0",
           float(jnp.max(jnp.abs(data["old_log_prob"]))) == 0.0)
-    check("dead slot coma_adv is all exactly 0",
-          float(jnp.max(jnp.abs(data["old_coma_adv"]))) == 0.0)
+    check("dead slot has ZERO alive planets", int(jnp.sum(data["is_agent_alive"])) == 0,
+          f"n_alive={int(jnp.sum(data['is_agent_alive']))}")
     check("dead slot emits no launches", int(jnp.sum(data["can_launch"])) == 0)
 
     t = to_transition(data)
-    new_lp, new_v, ent, q = recompute_log_probs_and_value(model, params, t)
+    new_lp, new_v, ent = recompute_log_probs_and_value(model, params, t)
     check("recompute on a dead slot is NaN-free (finfo.min sentinels, not -inf)",
-          bool(jnp.all(jnp.isfinite(new_lp)) & jnp.isfinite(new_v)
-               & jnp.all(jnp.isfinite(ent)) & jnp.all(jnp.isfinite(q))))
+          bool(jnp.all(jnp.isfinite(new_lp)) & jnp.all(jnp.isfinite(new_v))
+               & jnp.all(jnp.isfinite(ent))))
 
 
 # ============================================================
@@ -832,14 +839,15 @@ def test_ppo_step(model, params, state, rng):
     batch = jax.tree_util.tree_map(
         lambda *xs: jnp.stack(xs), *[to_transition(d) for d in datas]
     )
-    team_adv = jnp.array([1.0, -0.5, 0.0, 0.0], dtype=jnp.float32)
-    returns = jnp.array([2.0, -1.0, 0.0, 0.0], dtype=jnp.float32)
+    # Per-planet advantages and returns, both (BATCH, MAX_PLANETS).
+    alive = batch.is_agent_alive.astype(jnp.float32)
+    adv = jnp.array([1.0, -0.5, 0.0, 0.0], dtype=jnp.float32)[:, None] * alive
+    returns = jnp.array([2.0, -1.0, 0.0, 0.0], dtype=jnp.float32)[:, None] * alive
 
     optimizer = optax.chain(optax.clip_by_global_norm(0.5), optax.adam(3e-4))
     opt_state = optimizer.init(params)
     new_params, _, inf = ppo_update_step(
-        model, params, opt_state, optimizer, batch,
-        team_adv, batch.old_coma_adv, returns,
+        model, params, opt_state, optimizer, batch, adv, returns,
     )
     finite = all(bool(jnp.all(jnp.isfinite(v))) for v in inf.values())
     check("all loss terms finite", finite,
@@ -875,9 +883,14 @@ def test_double_targeting_signature():
     # Derived, never hand-written: hand-written buckets can contradict the ETAs,
     # and the bucketed-subset-of-exact property only holds when they agree.
     buc = claim_bucket(eta).astype(jnp.int32)
+    # Joint-sufficiency inputs: planets 0 and 1 each send 6 at a target needing 10,
+    # so neither is sufficient alone but the pair is -> both count as MASSING.
+    shp = jnp.zeros((4, MAX_PLANETS), dtype=jnp.float32)
+    shp = shp.at[0, 0].set(6.0).at[0, 1].set(6.0).at[0, 3].set(6.0).at[0, 2].set(6.0)
+    req = jnp.zeros((4, MAX_PLANETS), dtype=jnp.float32)
+    req = req.at[0, 0].set(10.0).at[0, 1].set(10.0).at[0, 3].set(10.0).at[0, 2].set(10.0)
 
-    same_t, same_b, same_x, cross, total = compute_double_targeting(
-        tgt, buc, eta, lau, red)
+    same_t, same_b, same_x, cross, total, grouped, overkill, massing, insuff =         compute_double_targeting(tgt, buc, eta, lau, red, shp, req)
     # Tolerance, not exact equality: the counter sums (1 - 1/c) per launcher, so a
     # 3-fleet pile-up accumulates 1/3 three times in float32 -> 1.9999999. With the
     # exact counter this matters more, not less — a non-transitive chain makes
@@ -897,9 +910,35 @@ def test_double_targeting_signature():
     print(f"    sequenced-assault volume (same_target - exact) = "
           f"{float(same_t) - float(same_x):.4f}")
 
+    # Joint-sufficiency split: it must PARTITION the co-arriving population.
+    check("grouped == 2 (planets 0 and 1; planet 3 is sequenced, planet 2 is alone)",
+          abs(float(grouped) - 2.0) < 1e-6, f"got {float(grouped)}")
+    check("the split partitions grouped exactly",
+          abs(float(overkill) + float(massing) + float(insuff) - float(grouped)) < 1e-6,
+          f"{float(overkill)}+{float(massing)}+{float(insuff)} vs {float(grouped)}")
+    check("6+6 against a requirement of 10 is MASSING, not overkill",
+          abs(float(massing) - 2.0) < 1e-6 and abs(float(overkill)) < 1e-6,
+          f"massing={float(massing)}, overkill={float(overkill)}")
+
+    # CONTROL: make planet 1 sufficient on its own -> planet 0 becomes redundant.
+    shp_big = shp.at[0, 1].set(20.0)
+    *_, g2, ov2, ma2, in2 = compute_double_targeting(tgt, buc, eta, lau, red, shp_big, req)
+    check("CONTROL: a sibling already landing >= required makes the other OVERKILL",
+          abs(float(ov2) - 1.0) < 1e-6 and abs(float(ma2) - 1.0) < 1e-6
+          and abs(float(g2) - 2.0) < 1e-6,
+          f"grouped={float(g2)}, overkill={float(ov2)}, massing={float(ma2)}")
+
+    # CONTROL: a pair that still cannot take the target is INSUFFICIENT, not massing.
+    shp_small = shp.at[0, 0].set(2.0).at[0, 1].set(2.0)
+    *_, g3, ov3, ma3, in3 = compute_double_targeting(tgt, buc, eta, lau, red, shp_small, req)
+    check("CONTROL: 2+2 against a requirement of 10 is INSUFFICIENT",
+          abs(float(in3) - 2.0) < 1e-6 and abs(float(ma3)) < 1e-6
+          and abs(float(ov3)) < 1e-6,
+          f"insufficient={float(in3)}, massing={float(ma3)}, overkill={float(ov3)}")
+
     # NEG CONTROL 1: a redundant flag on a planet that did NOT launch must not count.
     red2 = jnp.zeros((4, MAX_PLANETS), dtype=bool).at[0, 9].set(True)
-    *_, cross2, _ = compute_double_targeting(tgt, buc, eta, lau, red2)
+    _, _, _, cross2, *_ = compute_double_targeting(tgt, buc, eta, lau, red2, shp, req)
     check("NEG CONTROL: redundant_inbound on a non-launching planet is ignored",
           abs(float(cross2)) < 1e-6, f"got {float(cross2)}")
 
@@ -908,8 +947,8 @@ def test_double_targeting_signature():
     # equalizing ETAs cannot move the bucketed one beyond what its buckets say —
     # so run both controls, not one. A single control here would pass against an
     # implementation that computed one counter and aliased the other to it.
-    _, same_b_flat, same_x_flat, _, _ = compute_double_targeting(
-        tgt, jnp.zeros_like(buc), eta, lau, red)
+    _, same_b_flat, same_x_flat, *_ = compute_double_targeting(
+        tgt, jnp.zeros_like(buc), eta, lau, red, shp, req)
     check("CONTROL A: all-one-bucket -> bucketed rises to same_target",
           abs(float(same_b_flat) - 2.0) < 1e-6, f"got {float(same_b_flat)}")
     check("CONTROL A: all-one-bucket leaves the EXACT counter untouched",
@@ -917,8 +956,8 @@ def test_double_targeting_signature():
           f"{float(same_x)} -> {float(same_x_flat)}")
 
     eta_eq = jnp.zeros_like(eta)   # every fleet lands at the same instant
-    _, same_b_eq, same_x_eq, _, _ = compute_double_targeting(
-        tgt, buc, eta_eq, lau, red)
+    _, same_b_eq, same_x_eq, *_ = compute_double_targeting(
+        tgt, buc, eta_eq, lau, red, shp, req)
     check("CONTROL B: all-equal-ETA -> exact rises to same_target",
           abs(float(same_x_eq) - 2.0) < 1e-6, f"got {float(same_x_eq)}")
     check("CONTROL B: all-equal-ETA leaves the BUCKETED counter untouched",
@@ -939,7 +978,7 @@ def test_overcommit_report(model, params, state, data):
     ft, et = predict_all_fleet_arrival_timelines(state, jnp.float32(0.0))
     eta = estimate_eta_steps(state, cand_idx)
     required, _, _ = compute_required_to_take(
-        state, cand_idx, arrival_cumulative(ft), arrival_cumulative(et), eta
+        state, jnp.int32(0), cand_idx, arrival_cumulative(ft), arrival_cumulative(et), eta
     )
     slot = data["sampled_cand_slot"]
     req_chosen = jnp.take_along_axis(required, slot[:, None], axis=1).squeeze(-1)
@@ -1080,7 +1119,6 @@ def main():
     test_massing_legal()
     test_ship_action_mask_exhaustive()
     test_windowed_requirement()
-    test_blend_advantages()
     test_dead_slot(model, params, state, arng)
     test_ppo_step(model, params, state, arng)
     test_double_targeting_signature()

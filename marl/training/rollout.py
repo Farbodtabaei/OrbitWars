@@ -26,6 +26,8 @@ pi(a_i | s, claims_<i), rather than a product of independent marginals. The
 realized per-planet mask is stored on the Transition so PPO replays the exact
 same conditioning at update time.
 """
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
 
@@ -36,12 +38,14 @@ from training.mappo import (
 from training.config import (
     MAX_PLANETS, MAX_VISIBLE_TARGETS, MAX_ACTIONS_PER_PLAYER, MAX_AGENTS,
     SHIP_ACTION_HALF, SHIP_ACTION_ALL, SHIP_ACTION_WAIT, SHIP_ACTION_CAPTURE,
-    MIN_SOURCE_SHIPS, MAX_FLEET_SPEED, COVERED_MARGIN,
+    MIN_SOURCE_SHIPS, COVERED_MARGIN,
 )
-from physics.lead_angle import compute_lead_angle
+from physics.lead_angle import (
+    compute_lead_angle, arrival_step, min_ships_to_arrive_by, substep_times,
+)
 from physics.physics_masking_jax import (
-    predict_all_fleet_arrival_timelines, arrival_cumulative, window_bounds,
-    claim_bucket, NUM_CLAIM_BUCKETS,
+    predict_all_fleet_arrival_timelines, arrival_cumulative, claim_bucket,
+    NUM_CLAIM_BUCKETS, HORIZON_STEPS,
 )
 from features.pairwise_features import compute_pairwise_features
 from features.vision import select_visible_targets_all_sources, gather_visible_features
@@ -84,95 +88,290 @@ def act_for_all_players_vs_heuristic(model, params, state, num_agents, rng,
     return action_blocks, transition_data, is_trained_mask
 
 
+def eta_for_size(state, source_indices, target_indices, ships) -> jnp.ndarray:
+    """Arrival STEP for a fleet of `ships` flying source -> target.
+
+    Solves the orbital intercept, so this is the time the fleet is ACTUALLY in the
+    air — which is what the target grows for, and what decides whose in-flight
+    fleets land alongside it. Broadcasts over whatever shape the indices have.
+
+    An integer engine step, not a continuous time, because that is what everything
+    downstream keys on: `required_at_eta` reads the target's forecast at one step and
+    `claim_bucket` books the claim against one step. `arrival_step` gets that step by
+    replaying the engine's own two collision sweeps instead of rounding a continuous
+    intercept time up — exact on 630 of 630 real landings against 613 for the rounding.
+    """
+    steps, _ = arrival_step(
+        state.planets[source_indices, 2], state.planets[source_indices, 3],
+        state.planets[target_indices, 2], state.planets[target_indices, 3],
+        state.planets[target_indices, 4], ships, state.angular_velocity,
+        state.planets[source_indices, 4],
+    )
+    return steps
+
+
 def estimate_eta_steps(state, candidate_indices) -> jnp.ndarray:
-    """
-    (MAX_PLANETS, MAX_VISIBLE_TARGETS) straight-line travel-time estimate for a
-    fleet sent from each source to each of its candidates.
+    """(MAX_PLANETS, MAX_VISIBLE_TARGETS) reference ETA, from a half-garrison fleet.
 
-    Speed comes from a HALF-garrison send — the modal fleet size — rather than
-    the old CONSERVATIVE_MIN_SPEED=1.0 assumption, which overstated travel time
-    by up to 6x and therefore wildly overstated how much a target would grow
-    before arrival. Used only to decide which arrival steps count as landing
-    alongside us; real aiming still goes through compute_lead_angle.
+    A reference only, because it has to be computed before any size is chosen: it
+    feeds the pre-decision pruning gates (target saturation, `covered`) and seeds
+    the capture solve. Every ETA attached to a size we actually launch is solved for
+    that size — see `resolve_capture_size` and the claim scan.
     """
-    src_x = state.planets[:, 2][:, None]
-    src_y = state.planets[:, 3][:, None]
-    tgt_x = state.planets[candidate_indices, 2]
-    tgt_y = state.planets[candidate_indices, 3]
-    dist = jnp.hypot(tgt_x - src_x, tgt_y - src_y)
-
     ref_ships = jnp.maximum(jnp.floor(state.planets[:, 5] * 0.5), 1.0)[:, None]
-    speed = 1.0 + (MAX_FLEET_SPEED - 1.0) * (jnp.log(ref_ships) / jnp.log(1000.0)) ** 1.5
-    speed = jnp.clip(speed, 1.0, MAX_FLEET_SPEED)
-    return dist / speed
+    sources = jnp.broadcast_to(
+        jnp.arange(MAX_PLANETS)[:, None], candidate_indices.shape
+    )
+    return eta_for_size(
+        state, sources, candidate_indices,
+        jnp.broadcast_to(ref_ships, candidate_indices.shape),
+    )
 
 
-def compute_required_to_take(state, candidate_indices, friendly_cum, enemy_cum, eta):
+class TargetForecast(NamedTuple):
+    """What every planet looks like at every arrival step, given the fleets in flight.
+
+    `ships[p, k]` and `mine[p, k]` describe the planet a fleet landing at step k
+    meets: every step before k fully resolved, plus step k's own production, before
+    step k's combat. The `_alone` pair is the same replay with our own in-flight
+    fleets deleted, so a requirement measured against it takes no credit for help
+    already on the way.
     """
-    Ships that must LAND to flip each candidate target.
+    ships: jnp.ndarray
+    mine: jnp.ndarray
+    ships_alone: jnp.ndarray
+    mine_alone: jnp.ndarray
 
-    Returns (required, required_gross, friendly_in_window), each
-    (MAX_PLANETS, MAX_VISIBLE_TARGETS):
-      required_gross      — garrison + growth during our flight + enemy ships
-                            landing in OUR arrival window, +1 to take it.
-      required            — required_gross minus friendly ships already in
-                            flight that land in the same window (they fight
-                            alongside us), floored at 1.
-      friendly_in_window  — that friendly credit, kept for diagnostics.
 
-    Only arrivals near our own ETA are counted. The previous version summed both
-    sides over the entire 100-step horizon, which produced two opposite failure
-    modes simultaneously: a friendly fleet due 80 steps later cancelled the whole
-    requirement (-> send exactly 1 ship, the size-1 trickle), while a busy lane
-    inflated the requirement past the garrison (-> dump the entire garrison).
+def forecast_targets(state, self_player, friendly_cum, enemy_cum):
+    """Replay every planet forward through the fleets already in flight.
+
+    Pooling the earlier arrivals into a net was not merely loose, it was wrong in
+    the UNDER-send direction: a neutral holding 15 ships with an ally of 15 and an
+    enemy of 30 both landing before us netted to "nothing left, send 1", when what
+    actually happens is that the enemy's 30 fight the garrison on their own, 15 of
+    them survive and capture it, and we arrive at a producing enemy planet. The
+    engine test flew exactly that and the 1-ship fleet bounced.
+
+    Replaying costs less than the thing it replaces: one scan over HORIZON_STEPS
+    for all MAX_PLANETS once per decision, where the pooled form was recomputed per
+    candidate and per enumerated arrival time inside the capture solve.
+
+    Mirrors `planet_production` then `resolve_combat` (engine): production lands on
+    owned planets only, same-step arrivals annihilate 1:1 across the two sides, the
+    surplus reinforces its own planet or attacks anyone else's, and a capture needs
+    STRICTLY more than the garrison. Sides are collapsed to ours/theirs, which is
+    exact for two players and is already how the arrival timelines are split.
     """
-    tgt_ships = state.planets[candidate_indices, 5]
-    tgt_prod = state.planets[candidate_indices, 6]
-    tgt_is_neutral = state.planets[candidate_indices, 1] < -0.5
+    prod = state.planets[:, 6]
+    owner = state.planets[:, 1]
+    is_mine = (owner == self_player.astype(jnp.float32)) & state.planet_mask
+    side0 = jnp.where(is_mine, 1.0, jnp.where(owner < -0.5, 0.0, -1.0))
+    ships0 = state.planets[:, 5]
 
-    # Only OWNED planets grow during flight — the engine applies production to
-    # owned planets only. Projecting growth for a neutral phantom-inflates the
-    # send and dumps a garrison to take a planet that stays empty.
-    growth = jnp.where(tgt_is_neutral, 0.0, tgt_prod * eta)
+    # Arrivals AT step k, from the strictly-before-k cumulative.
+    lo, hi = 0, HORIZON_STEPS + 1
+    f_at = friendly_cum[:, lo + 1:hi + 1] - friendly_cum[:, lo:hi]
+    e_at = enemy_cum[:, lo + 1:hi + 1] - enemy_cum[:, lo:hi]
 
-    lo, hi = window_bounds(eta)
-    friendly_win = friendly_cum[candidate_indices, hi] - friendly_cum[candidate_indices, lo]
-    enemy_win = enemy_cum[candidate_indices, hi] - enemy_cum[candidate_indices, lo]
+    # Step k applies its production tick and then resolves its combat, so a fleet
+    # landing at step k meets k ticks -- measured against the engine, the garrison it
+    # fought was g0 + k * prod in 12 of 12 owned-target flights. There is no step 0,
+    # hence the flag.
+    is_step = (jnp.arange(HORIZON_STEPS + 1) >= 1).astype(jnp.float32)
 
-    required_gross = jnp.floor(tgt_ships + growth + enemy_win) + 1.0
-    required = jnp.maximum(required_gross - friendly_win, 1.0)
-    return required, required_gross, friendly_win
+    def replay(f_by_step):
+        # Production is carried as a TICK COUNT and multiplied once, never summed a
+        # step at a time. Adding prod 100 times in float32 drifts by ~1e-4, and
+        # `required` floors the garrison, so a target sitting exactly on an integer
+        # (15 ships, production 0.3, ten ticks) came out one ship short of what it
+        # needed. The count is exact and the multiply is one operation.
+        def one_step(carry, arrivals):
+            base, ticks, side = carry
+            f, e, tick = arrivals
+            ticks = ticks + tick * (side != 0.0)
+            ships = base + prod * ticks
+            met = (ships, side)
+
+            survivor = jnp.abs(f - e)
+            s_side = jnp.sign(f - e)
+            acts = survivor > 0.0
+            same = acts & (s_side == side)
+            hit = acts & (s_side != side)
+            left = ships - survivor
+            took = hit & (left < 0.0)
+            fought = jnp.where(same, ships + survivor,
+                               jnp.where(took, -left, jnp.where(hit, left, ships)))
+            return (jnp.where(acts, fought, base),
+                    jnp.where(acts, 0.0, ticks),
+                    jnp.where(took, s_side, side)), met
+
+        zeros = jnp.zeros_like(ships0)
+        _, (ships_t, side_t) = jax.lax.scan(
+            one_step, (ships0, zeros, side0), (f_by_step.T, e_at.T, is_step)
+        )
+        return ships_t.T, (side_t > 0.5).T
+
+    ships, mine = replay(f_at)
+    ships_alone, mine_alone = replay(jnp.zeros_like(f_at))
+    return TargetForecast(ships, mine, ships_alone, mine_alone)
 
 
-def compute_send_sizes(src, gap):
-    """(3,) float — what HALF / ALL / CAPTURE would each actually send.
+def required_at_eta(forecast, target_indices, friendly_cum, enemy_cum, eta):
+    """Ships that must LAND to flip `target_indices`, given OUR arrival time `eta`.
 
-    The SINGLE definition of send size, shared by the legality mask, the realized
-    launch and the size diagnostic. Keeping one definition is the point: the
-    aliasing bug this replaces existed precisely because the mask and the size were
-    decided in two different places, so an action could be legal and then be
-    resized into a duplicate of another one.
+    Shape-polymorphic in (target_indices, eta): the pre-scan call passes the whole
+    (P, T) candidate grid, the capture solve passes one scalar target and a vector
+    of candidate arrival times.
 
-    There is deliberately no floor and no round-up here. The floor is enforced
-    upstream as LEGALITY, by `compute_ship_action_mask`, which refuses a foreign
-    action whose size lands below MIN_SOURCE_SHIPS instead of inflating it.
+    Returns (required, required_alone, friendly_inbound):
+      required_alone   — what THIS planet must land on its own, against a forecast
+                         with none of our in-flight fleets in it.
+      required         — the same with that help counted, floored at 1.
+      friendly_inbound — friendly ships due to land by our step, for the `covered`
+                         gate.
 
-    CAPTURE means "send exactly the ships still missing", so successive planets top
-    the pile up toward `required` instead of each re-sending the full amount — the
-    cooperative primitive, and the only ship action that reads the requirement at
-    all.
+    Time-ORDERED, because the engine resolves combat step by step and the three
+    cases are genuinely different:
+
+      * Arrivals in OUR step pool per side and cancel 1:1 before anything touches
+        the garrison, so an enemy fleet landing WITH us adds exactly its size to
+        what we need and a friendly one subtracts exactly its size. That is the
+        only place `garrison + enemy + 1` is the right formula.
+      * Arrivals BEFORE us have already fought, and `forecast` has already played
+        them out — including a target that changes hands en route, and the
+        production it earns from the step it actually fell.
+      * Arrivals AFTER us cannot defend against us at all.
+
+    A symmetric +-window got the last two wrong at once, and the engine test caught
+    it: a neutral target with 25 ships and an enemy fleet of 12 landing SEVEN STEPS
+    AFTER us was sized at 38 (25 + 12 + 1) where 26 sufficed.
+
+    Not monotone in eta — a friendly fleet landing at step 12 helps a fleet of ours
+    landing at 12 and does nothing for one landing at 13 — which is why
+    `resolve_capture_size` enumerates arrival times instead of searching sizes.
     """
-    return jnp.stack([jnp.floor(src * 0.5), src, jnp.minimum(gap, src)])
+    # Our fleet resolves on the first integer step at which it has reached the
+    # surface, which is what the arrival timelines are indexed by.
+    step = jnp.clip(jnp.ceil(eta), 0.0, float(HORIZON_STEPS)).astype(jnp.int32)
+
+    f_before = friendly_cum[target_indices, step]
+    f_at = friendly_cum[target_indices, step + 1] - f_before
+    e_at = enemy_cum[target_indices, step + 1] - enemy_cum[target_indices, step]
+
+    def need(garrison, already_ours):
+        # Strictly more than the garrison, and the enemy landing with us cancels
+        # 1:1 first. Nothing to flip if it is ours by the time we land.
+        return jnp.where(already_ours, 1.0, jnp.floor(garrison + e_at) + 1.0)
+
+    gross = need(forecast.ships[target_indices, step],
+                 forecast.mine[target_indices, step])
+    required_alone = need(forecast.ships_alone[target_indices, step],
+                          forecast.mine_alone[target_indices, step])
+    return jnp.maximum(gross - f_at, 1.0), required_alone, f_before + f_at
 
 
-def compute_capture_legal_mask(state, self_player, candidate_indices, candidate_mask):
+def compute_required_to_take(state, self_player, candidate_indices,
+                             friendly_cum, enemy_cum, eta):
+    """`required_at_eta` over the whole (source, candidate) grid at the reference ETA."""
+    forecast = forecast_targets(state, self_player, friendly_cum, enemy_cum)
+    return required_at_eta(forecast, candidate_indices, friendly_cum, enemy_cum, eta)
+
+
+def resolve_capture_size(state, source_index, target_index, forecast,
+                          friendly_cum, enemy_cum, committed, src):
+    """The smallest CAPTURE size that flips one target: (ships, eta, suffices).
+
+    Self-referential, which is the whole difficulty: a fleet's speed depends on its
+    size, so its arrival time does, so how much the target grows before it lands
+    does, so how many ships are `required` does — and that is the size. Worse,
+    `required_at_eta` is not monotone in the arrival time (an in-flight friendly only
+    helps a fleet landing in its own step, so one substep later the requirement jumps
+    up), so there is no closed form, no sound bisection, and climbing from an estimate
+    can walk right past the answer.
+
+    It is still solvable exactly, because arrival times are DISCRETE: the intercept
+    search can only return a point of `substep_times()`, and the step a fleet actually
+    resolves on is an integer. So enumerate arrival times, not sizes.
+
+      * For each candidate arrival time t, the smallest fleet that can be there by
+        then is `min_ships_to_arrive_by` (the speed law inverted), and the smallest
+        fleet that suffices if it lands at t is `required(t) - already(t)`. Take the
+        max of the two: that is the only size worth considering for time t.
+      * A fleet that size may arrive EARLIER than t, where the requirement is a
+        different number, so each candidate is re-checked at its OWN `arrival_step`
+        and its own ledger bucket. Nothing is trusted at the time it was solved for.
+        That re-check is the engine's own collision sweeps, not a rounded intercept
+        time, so a candidate that survives it is judged against the step the fleet
+        really lands on.
+      * Answer = the smallest candidate that survives that check.
+
+    That is the true minimum, not an approximation of it. Let n* be the smallest
+    feasible size and E* its arrival time. At t = E* the candidate is
+    max(min_ships(E*), required(E*) - already(E*)) <= n*; being <= n* it cannot
+    arrive later than E*, and being >= min_ships(E*) it cannot arrive earlier, so it
+    arrives exactly at E* — where it is feasible by construction. Minimality of n*
+    then forces it to BE n*.
+
+    `suffices` False means no size in [1, src] flips the target, geometry included
+    (a target the fleet cannot even reach inside CANDIDATE_HORIZON lands here too).
+    The size returned is then `src`, so the size diagnostics still read it as "the
+    need exceeded what this planet could send"; the mask makes CAPTURE illegal
+    either way.
     """
-    "Could this source flip this target on its OWN, right now?"
+    times = substep_times()
+    reach_ships, reachable = min_ships_to_arrive_by(
+        state.planets[source_index, 2], state.planets[source_index, 3],
+        state.planets[target_index, 2], state.planets[target_index, 3],
+        state.planets[target_index, 4], times, state.angular_velocity,
+        state.planets[source_index, 4],
+    )
+    req_t, _, _ = required_at_eta(
+        forecast, target_index, friendly_cum, enemy_cum, times
+    )
+    need_t = jnp.ceil(req_t - committed[target_index, claim_bucket(times)])
+    cand = jnp.maximum(jnp.maximum(reach_ships, need_t), 1.0)
 
-    This is now purely an INPUT FEATURE for the ship-action head, not a legality
-    gate. Gating attacks on it made a lone planet out-shipping the target the
-    only way to attack at all, which is exactly what put multi-planet assault
-    outside the action space.
+    eta_c = eta_for_size(state, source_index, target_index, cand)
+    req_c, _, _ = required_at_eta(
+        forecast, target_index, friendly_cum, enemy_cum, eta_c
+    )
+    already_c = committed[target_index, claim_bucket(eta_c)]
+
+    feasible = reachable & (cand <= src) & ((cand + already_c) >= req_c)
+    best = jnp.min(jnp.where(feasible, cand, jnp.inf))
+    suffices = jnp.isfinite(best)
+    ships = jnp.where(suffices, best, src)
+    eta = eta_for_size(state, source_index, target_index, jnp.maximum(ships, 1.0))
+    return ships, eta, suffices
+
+
+def compute_send_sizes(src, capture_ships):
+    """(3,) float — ships HALF / ALL / CAPTURE would each send, in that order.
+
+    The single definition of send size, shared by the legality mask, the realized
+    launch and the size diagnostic. No MIN_SOURCE_SHIPS floor here: the floor is a
+    legality condition in `compute_ship_action_mask`, never a round-up.
+
+    HALF and ALL are exact by construction. `capture_ships` comes from
+    `resolve_capture_size`, which already returns it integral and capped; the ceil
+    and cap are repeated here because the engine casts the request to int32 and
+    rejects an overdraft outright (`step_game`), so a fractional size would fly one
+    ship short of a target it had computed exactly and an oversized one would not
+    fly at all. Keeping them here makes this total for any caller — the enumeration
+    in tests/capture_size_test.py leans on that.
+    """
+    return jnp.stack([
+        jnp.floor(src * 0.5), src, jnp.minimum(jnp.ceil(capture_ships), src),
+    ])
+
+
+def compute_capture_sufficiency(state, self_player, candidate_indices, candidate_mask):
+    """"Could this source flip this target on its own, right now?"
+
+    An INPUT FEATURE for the ship-action head, not a legality gate; the gate it
+    used to be made a lone planet out-shipping the target the only way to attack,
+    which put multi-planet assault outside the action space.
     """
     planets = state.planets
     owner = planets[:, 1]
@@ -202,7 +401,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     )
     candidate_indices, candidate_mask = select_visible_targets_all_sources(state)
     candidate_features = gather_visible_features(features_full, candidate_indices, candidate_mask)
-    capture_legal_mask = compute_capture_legal_mask(state, self_player, candidate_indices, candidate_mask)
+    capture_sufficiency = compute_capture_sufficiency(state, self_player, candidate_indices, candidate_mask)
 
     friendly_timeline, enemy_timeline = predict_all_fleet_arrival_timelines(
         state, self_player.astype(jnp.float32)
@@ -210,13 +409,17 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     friendly_cum = arrival_cumulative(friendly_timeline)
     enemy_cum = arrival_cumulative(enemy_timeline)
 
+    # One replay of every planet's future, shared by the pre-scan grid and by every
+    # arrival time the capture solve enumerates.
+    target_forecast = forecast_targets(state, self_player, friendly_cum, enemy_cum)
+
     eta = estimate_eta_steps(state, candidate_indices)
-    required, required_gross, friendly_in_window = compute_required_to_take(
-        state, candidate_indices, friendly_cum, enemy_cum, eta
+    required, required_alone, friendly_inbound = required_at_eta(
+        target_forecast, candidate_indices, friendly_cum, enemy_cum, eta
     )
-    # Which arrival-time bucket each (source, candidate) launch would land in.
-    # `required` was already time-resolved per source via eta; this is what makes
-    # the sibling-commitment LEDGER time-resolved to match.
+    # Which arrival-time bucket each (source, candidate) launch would land in, at
+    # the reference ETA. Makes the sibling-commitment LEDGER time-resolved to match
+    # `required`. Reads only; a launch is BOOKED at the bucket of its actual size.
     eta_bucket = claim_bucket(eta)              # (P, T) int32
 
     planets = state.planets
@@ -225,8 +428,8 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
 
     pooled_summary = build_pooled_summary(features_full, valid_mask)
 
-    raw_target_score, embeddings, state_value = model.apply(
-        params, candidate_features, candidate_mask, capture_legal_mask, pooled_summary,
+    raw_target_score, embeddings, planet_value = model.apply(
+        params, candidate_features, candidate_mask, capture_sufficiency, pooled_summary,
         is_active_agent,
     )
 
@@ -235,7 +438,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     # what keeps an autoregressive policy affordable: one forward pass, then a
     # 40-step scan of pure arithmetic.
     ship_logits_all = model.apply(
-        params, embeddings, capture_legal_mask, method=model.ship_action_logits
+        params, embeddings, capture_sufficiency, method=model.ship_action_logits
     )  # (MAX_PLANETS, MAX_VISIBLE_TARGETS, NUM_SHIP_ACTIONS)
 
     cand_is_mine = is_mine[candidate_indices]      # (P, T)
@@ -252,39 +455,22 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         cand_row = candidate_indices[i]
         req_row = required[i]
         bucket_row = eta_bucket[i]
-        # Only ships that would land in the SAME arrival window as this planet's
-        # own fleet count against it. A sibling whose fleet is due 50 steps later
-        # is not helping take the planet now, so it must not make the target look
-        # covered — that reading is what turned the ledger into a reason to skip
-        # targets and sit still.
+        # Only ships landing in the SAME arrival window count against a target; a
+        # sibling due 50 steps later is not helping take it now. At reference ETA
+        # here because this feeds the pre-decision gates; the realized launch reads
+        # the ledger at its own exact bucket.
         already = committed[cand_row, bucket_row]        # (T,)
         row_is_mine = cand_is_mine[i]
 
-        # A non-owned target drops out of this planet's candidate set only once
-        # siblings have committed enough CO-ARRIVING ships to flip it. Below that
-        # threshold it stays available, so a deliberate multi-planet assault still
-        # forms: this suppresses OVERKILL without forbidding MASSING. Own planets
-        # never saturate — stacking reinforcements onto a staging base is fine.
+        # A foreign target leaves this planet's candidate set only once enough
+        # CO-ARRIVING ships are committed to flip it, so massing still forms while
+        # overkill is suppressed. Own planets never saturate.
         #
-        # `covered` extends that from THIS step's siblings to fleets ALREADY IN
-        # FLIGHT, which is where most of the measured redundancy lives (12.0% of
-        # launches vs 7.1% same-step). It was previously unreachable from here only
-        # because of a clamp: `required = max(required_gross - friendly_win, 1.0)`
-        # never returns 0, so at a fully-covered target `already >= req_row` is
-        # False for the FIRST source (already = 0 < 1.0) and the target stays
-        # available. Reading the un-clamped pair directly fixes that. Measured: the
-        # clamp fires in 100% of covered-target launches.
-        #
-        # This gates at the target-SELECTION level, which is why it catches the
-        # majority case: 95% of covered-target launches were HALF or ALL, garrison
-        # fractions that never read `required` and so cannot be reined in by any
-        # size rule (mean 20.06 ships at an already-covered target).
-        #
-        # COVERED_MARGIN > 1 because an in-flight friendly is not a certainty — it
-        # can be intercepted before arrival — so "covered" is required to be covered
-        # with room to spare. Measured coverage ratios are heavily over-covered
-        # (p50 1.80), so the conservative end already removes most of it.
-        covered = friendly_in_window[i] >= required_gross[i] * COVERED_MARGIN
+        # `covered` extends the same idea to fleets already in flight, and compares
+        # against `required_alone` on purpose: `required` already nets those fleets
+        # out and is floored at 1.0, so testing against it would be circular.
+        # COVERED_MARGIN > 1 because an in-flight friendly can still be intercepted.
+        covered = friendly_inbound[i] >= required_alone[i] * COVERED_MARGIN
         saturated = (~row_is_mine) & ((already >= req_row) | covered)
         free = candidate_mask[i] & (~saturated)
         has_free = jnp.any(free)
@@ -301,27 +487,22 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
             slot = jax.random.categorical(target_key, score)
         target_lp = jax.nn.log_softmax(score)[slot]
 
-        # Sizes are decided BEFORE legality, because legality is a property OF the
-        # size. A source that cannot put MIN_SOURCE_SHIPS behind any single action
-        # therefore has only WAIT against a foreign target, and its garrison
-        # accumulates instead of dribbling. Measured justification for the floor
-        # itself: at the median launch distance (28u) and ~2 ships/step production, a
-        # 3-ship fleet needs 21.1 steps to arrive, while WAITING to 10 and then
-        # launching arrives at 17.7 — EARLIER, with 3.3x the ships. The speed curve
-        # (1 + 5*(log n / log 1000)^1.5) is steep enough at the low end that
-        # accumulating is not a delay at all, so this does not slow expansion; it is
-        # the trickle that was slowing it. Own-planet transfers are exempt: those
-        # ships are consolidated rather than fed to attrition.
-        #
-        # This SUBSUMES the previous `can_contribute` gate (a source-level
-        # "src >= FLOOR or own target" predicate folded into has_free) and is more
-        # precise than it: the gate let a 15-ship source pick HALF and then rounded
-        # the resulting 7 up to 10, whereas here that HALF is simply illegal.
+        # Sizes are decided BEFORE legality, because legality is a property of the
+        # size: a source that cannot put MIN_SOURCE_SHIPS behind any single action has
+        # only WAIT against a foreign target, and its garrison accumulates instead of
+        # dribbling. Accumulating is not even a delay — the speed curve is steep
+        # enough at the low end that waiting to 10 and launching ARRIVES EARLIER than
+        # a 3-ship fleet sent now, with 3.3x the ships.
         src = src_ships_floor[i]
-        gap = jnp.maximum(req_row[slot] - already[slot], 0.0)
-        send_sizes = compute_send_sizes(src, gap)
+        tgt_idx = cand_row[slot]
+        capture_ships, _capture_eta, capture_suffices = resolve_capture_size(
+            state, i, tgt_idx, target_forecast, friendly_cum, enemy_cum, committed, src,
+        )
+        send_sizes = compute_send_sizes(src, capture_ships)
 
-        ship_mask = compute_ship_action_mask(row_is_mine[slot], has_free, send_sizes)
+        ship_mask = compute_ship_action_mask(
+            row_is_mine[slot], has_free, send_sizes, capture_suffices
+        )
         ship_logits = apply_ship_action_mask(ship_logits_all[i, slot], ship_mask)
         if greedy:
             ship_action = jnp.argmax(ship_logits)
@@ -329,9 +510,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
             ship_action = jax.random.categorical(ship_key, ship_logits)
         ship_lp = jax.nn.log_softmax(ship_logits)[ship_action]
 
-        # No post-hoc resizing: the sampled action's size IS what flies. Every legal
-        # action already clears the floor, so nothing needs rounding, and a 3-ship
-        # intention can no longer be inflated into a 10-ship fleet.
+        # No post-hoc resizing: the sampled action's size IS what flies.
         ships = jnp.where(
             ship_action == SHIP_ACTION_WAIT,
             0.0,
@@ -339,24 +518,23 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         )
         ships = jnp.where(is_active_agent[i], ships, 0.0)
 
-        # Aiming is solved HERE, inside the scan, rather than by a post-scan vmap
-        # over all MAX_PLANETS sources. Two independent reasons:
-        #   1. Correctness — a launch with no valid intercept never reaches the
-        #      engine, so booking its ships in the ledger told the following
-        #      siblings a target was already covered when nothing was flying at
-        #      it. They then under-sent (or skipped it), which is the same
-        #      pathology the ledger exists to prevent, inverted.
-        #   2. Memory — compute_lead_angle internally builds a
-        #      (CANDIDATE_HORIZON*SUBSTEPS, MAX_PLANETS) obstruction grid. Under
-        #      the old vmap that grid was stacked MAX_PLANETS-wide; in the scan
-        #      only one source's grid is live at a time.
-        tgt_idx = cand_row[slot]
+        # Aiming is solved inside the scan, not by a post-scan vmap, for two
+        # reasons. Correctness: a launch with no valid intercept never reaches the
+        # engine, so booking its ships would tell later siblings a target was covered
+        # when nothing was flying at it. Memory: compute_lead_angle builds a
+        # (CANDIDATE_HORIZON*SUBSTEPS, MAX_PLANETS) obstruction grid, and only one
+        # source's grid is live at a time here.
         angle, shot_found = compute_lead_angle(
             state, planets[i], planets[tgt_idx], ships, state.angular_velocity
         )
         ships = jnp.where(shot_found, ships, 0.0)
 
-        committed = committed.at[tgt_idx, bucket_row[slot]].add(ships)
+        # Booked at the bucket the LAUNCHED fleet actually lands in, solved for its
+        # own size — not at the reference bucket. A 12-ship capture and a 200-ship
+        # dump at the same target arrive many steps apart, and telling siblings
+        # otherwise is how phantom massing gets counted.
+        launch_eta = eta_for_size(state, i, tgt_idx, ships)
+        committed = committed.at[tgt_idx, claim_bucket(launch_eta)].add(ships)
 
         # ------------------------------------------------------------------
         # DIAGNOSTIC ONLY — nothing below feeds the action, the ledger or PPO.
@@ -365,35 +543,18 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         # ------------------------------------------------------------------
         tgt_is_mine = row_is_mine[slot]
 
-        # (a) SIZE DEGENERACY — now a REGRESSION GUARD rather than a bug hunt. How
-        # many DISTINCT send sizes the legal non-WAIT actions produce. When the floor
-        # was applied after the fact it mapped several actions onto one size (at
-        # src == FLOOR all three sent FLOOR; HALF and CAPTURE aliased across the
-        # whole 10-20 band whenever the gap was under the floor), so the modal
-        # decision was a 4-way head with 2-3 outcomes: the entropy bonus pushed
-        # toward uniform over duplicates and COMA split credit across identical
-        # consequences, making that share of the ship gradient noise. Baseline before
-        # the repair: mean_distinct_sizes 1.606 of 2.243 legal, 76.5% of foreign
-        # decisions containing a duplicate.
-        #
-        # The floor as legality took this from 0.765 to 0.562 on foreign decisions. The
-        # residual was a different kind of duplicate — coincidences of the REQUIREMENT
-        # rather than sizes manufactured by a round-up: ALL == CAPTURE when gap >= src
-        # ("the gap exceeds everything I have"), and HALF == CAPTURE when
-        # gap == floor(src/2). Both are now gone too, because CAPTURE is illegal
-        # whenever its size duplicates a legal action's, so this should reach single
-        # digits. HALF == ALL is impossible (floor(src/2) == src only at src == 0), so
-        # there is no further pair left to remove — a residual above a few percent
-        # means the size definition grew a case this reasoning does not cover.
+        # (a) SIZE DEGENERACY, a regression guard: how many DISTINCT send sizes the
+        # legal non-WAIT actions produce. Aliasing here means the head is choosing
+        # among outcomes it cannot distinguish, so that share of the ship gradient is
+        # noise. Should now be near zero — CAPTURE is illegal whenever its size
+        # duplicates a legal action's, and HALF == ALL is impossible.
         #
         # PAIR IT WITH mean_distinct_sizes, which must NOT move: every action the
-        # distinctness rule removes is by construction a duplicate of a legal one, and
-        # CAPTURE is last in the stack so it is never the FIRST occurrence of a size.
-        # A drop there means the rule caught a real option.
+        # distinctness rule removes is a duplicate of a legal one, so a drop there
+        # means the rule caught a real option instead.
         #
-        # Counted over LEGALITY, not realized launches, so it is available whenever
-        # such a decision exists rather than only when sampling cooperates.
-        # Own-target decisions are split out because they are exempt from the floor.
+        # Counted over LEGALITY, not realized launches, so it does not depend on
+        # sampling. Own-target decisions are split out — they are floor-exempt.
         cand_sizes = send_sizes
         legal3 = ship_mask[:3]
         # A size counts once, at its FIRST legal occurrence: tril(-1) keeps only
@@ -412,87 +573,60 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         aliased_f = (probe & (n_distinct < n_legal)).astype(jnp.float32)
         foreign_probe_f = (probe & ~tgt_is_mine).astype(jnp.float32)
 
-        # ship_action_alias_frac is a ratio over the LEGAL set, so deleting actions
-        # improves it mechanically. The honest companion is the legal COUNT on the
-        # same population: if it collapsed toward 1, the head became less aliased AND
-        # less expressive, and the alias figure overstates the gain. Foreign-only,
-        # because that is where legality changed. Pre-repair the foreign count was
-        # exactly 3.0 by construction (the old mask made HALF/ALL/CAPTURE all legal
-        # whenever any target was free), so this needs no before-run to compare
-        # against; foreign mean_distinct is the pair to read it with, since removing a
-        # DUPLICATE costs no expressiveness while removing a distinct size does.
+        # alias_frac is a ratio over the LEGAL set, so deleting actions improves it
+        # mechanically. Read it with the legal COUNT on the same population: if that
+        # collapsed toward 1 the head became less aliased AND less expressive, and the
+        # alias figure overstates the gain. Foreign-only, since that is where legality
+        # differs; pair with foreign mean_distinct, because removing a duplicate costs
+        # no expressiveness while removing a distinct size does.
         foreign_legal_f = n_legal * foreign_probe_f
         foreign_distinct_f = n_distinct * foreign_probe_f
 
-        # MEASURED once by a within-run counterfactual of the old sizing scheme on the
-        # same decisions (16 env x 120 step, untrained), then removed: per foreign
-        # decision the repair deleted 0.887 legal actions, of which 0.577 carried a
-        # DISTINCT size and 0.310 were duplicates. So the alias fraction's fall is
-        # majority-denominator, and the distinct size lost is the constant
-        # min(FLOOR, src) the round-up manufactured — never requirement-shaped. On
-        # own targets, which are floor-exempt, distinct sizes ROSE (pooled 1.606 ->
-        # 1.872), so foreign is the only population where expressiveness fell.
-
-        # (b) SIZE QUALITY, over REALIZED launches. Pre-repair reference lines, same
-        # untrained setup: CAPTURE share of foreign launches 0.413 at gap >= FLOOR vs
-        # 0.423 at gap < FLOOR (statistically identical — the round-up never
-        # suppressed CAPTURE's SELECTION, it voided its CONSEQUENCE, since the choice
-        # then sent the same FLOOR ships as HALF/ALL), sufficient_share_foreign 0.313,
-        # overshoot_foreign 2.203. Post-repair, sends should move toward the
-        # requirement rather than toward garrison fractions: overshoot_foreign down
-        # from 2.203 toward 1.0, sufficient_share_foreign up from 0.313. The CAPTURE
-        # shares are only informative once TRAINED — an untrained net has no reason
-        # to prefer any action, so near-equal shares either side of the boundary are
-        # expected regardless.
-        # required_gross (not `required`) is the denominator on purpose: `required`
-        # subtracts inbound friendlies and clamps at 1.0, so at a covered target it
-        # is identically 1.0 and the ratio would just restate the ship count.
+        # (b) SIZE QUALITY, over REALIZED launches. Sends should sit near the
+        # requirement rather than at a garrison fraction: overshoot_foreign toward 1.0,
+        # sufficient_share_foreign up. CAPTURE shares are only informative once
+        # TRAINED — an untrained net has no reason to prefer any action.
         #
-        # The ships/required ratio is split by SUFFICIENCY, because the pooled ratio
-        # conflates two opposite errors and lands near 0.5 — under-sending at hard
-        # targets swamps over-sending at soft ones, so "toward 1" is not even the
-        # right direction for the pooled form. Sufficient launches isolate overkill;
-        # the sufficient SHARE isolates the hopeless attacks.
+        # required_alone, not `required`, is the denominator: `required` subtracts
+        # inbound friendlies and clamps at 1.0, so at a covered target it is
+        # identically 1.0 and the ratio would just restate the ship count.
+        #
+        # Split by SUFFICIENCY, because the pooled ratio conflates two opposite errors
+        # and lands near 0.5 — under-sending at hard targets swamps over-sending at
+        # soft ones, so "toward 1" is not even the right direction for it. Sufficient
+        # launches isolate overkill; the sufficient SHARE isolates hopeless attacks.
         launched_f = (ships > 0.0).astype(jnp.float32)
         foreign_launch_f = launched_f * (~tgt_is_mine).astype(jnp.float32)
         is_capture_f = (ship_action == SHIP_ACTION_CAPTURE).astype(jnp.float32)
+        # The realized CAPTURE size IS the ledger gap, ceil'd and capped at the
+        # garrison, so `gap >= src` below still reads as "the need exceeded what this
+        # planet could send" and every band these metrics name is unchanged.
+        gap = send_sizes[SHIP_ACTION_CAPTURE]
         gap_ge_floor_f = (gap >= MIN_SOURCE_SHIPS).astype(jnp.float32)
-        req_gross_here = required_gross[i, slot]
-        suff_f = foreign_launch_f * (ships >= req_gross_here).astype(jnp.float32)
+        req_alone_here = required_alone[i, slot]
+        suff_f = foreign_launch_f * (ships >= req_alone_here).astype(jnp.float32)
 
-        # overshoot_foreign has a FLOOR-INDUCED LOWER BOUND and cannot reach 1.0.
-        # Wherever required_gross < MIN_SOURCE_SHIPS the smallest LEGAL foreign send
-        # already exceeds the requirement: at a 3-ship neutral required_gross is 4 and
-        # the minimum legal send is 10, so the ratio is >= 2.5 no matter what the
-        # policy learns. There the metric measures the floor, not the policy. The
-        # _measurable variant conditions on required_gross >= MIN_SOURCE_SHIPS, and
-        # req_ge_floor_share says how much of the population that leaves — read the
-        # share first, because if it is small the unconditioned number is mostly floor
-        # arithmetic and the conditioned one is the only one about behaviour.
-        req_ge_floor_f = (req_gross_here >= MIN_SOURCE_SHIPS).astype(jnp.float32)
+        # overshoot_foreign has a FLOOR-INDUCED LOWER BOUND and cannot reach 1.0:
+        # wherever required_alone < MIN_SOURCE_SHIPS the smallest legal foreign send
+        # already exceeds it (a 3-ship neutral needs 4, the minimum send is 10), so
+        # there the metric measures the floor, not the policy. The _measurable variant
+        # conditions on required_alone >= MIN_SOURCE_SHIPS. Read req_ge_floor_share
+        # first: if it is small, only the conditioned number is about behaviour.
+        req_ge_floor_f = (req_alone_here >= MIN_SOURCE_SHIPS).astype(jnp.float32)
         suff_meas_f = suff_f * req_ge_floor_f
 
-        # `gap >= src` is the band where CAPTURE degenerated to ALL, now illegal.
-        # MEASURED, not inferred: sufficiency is only an UPPER BOUND on it. gap is net
-        # of both friendly inbound and sibling commitments (gap = max(required -
-        # already, 0), required = max(required_gross - friendly_win, 1)), so gap >= src
-        # implies required_gross >= src + friendly_win + already, hence insufficiency —
-        # the containment runs ONE WAY, with slack exactly friendly_win + already. Both
-        # of those are quantities the bucketed ledger and the covered gate made bite
-        # harder, so those mechanisms SHRINK the population this rule touches. Reported
-        # at decision level (denominator foreign_probe_count, which is what
-        # mean_legal_ship_actions_foreign is over) and at launch level (beside
-        # foreign_gap_ge_floor).
+        # `gap >= src` is the band where CAPTURE degenerates to ALL, hence illegal.
+        # Measured rather than inferred from sufficiency, which is only an upper bound
+        # on it. Reported at decision level (denominator foreign_probe_count) and at
+        # launch level (beside foreign_gap_ge_floor).
         gap_ge_src_f = (gap >= src).astype(jnp.float32)
 
-        # DENOMINATOR CONSEQUENCE of the rule: CAPTURE is now legal on a foreign target
-        # only when the gap clears the floor AND falls short of the garrison, so
-        # capture_share_foreign and capture_share_foreign_gap_ge_floor are measured over
-        # populations where CAPTURE is partly illegal by construction and WILL fall
-        # mechanically. The 0.372 / 0.469 readings are NOT comparable across this
-        # change; this conditioned share is. (The gap == floor(src/2) coincidence is
-        # left in the population: it is a measure-zero-ish integer accident, and
-        # excluding it would need the size vector, not just the gap.)
+        # DENOMINATOR GUARD: CAPTURE is legal on a foreign target only when the gap
+        # clears the floor AND falls short of the garrison, so capture_share_foreign
+        # and _gap_ge_floor are measured over populations where CAPTURE is partly
+        # illegal by construction and fall mechanically. This conditioned share is the
+        # comparable one. (The gap == floor(src/2) tie is left in: excluding it would
+        # need the size vector, not just the gap.)
         capture_legal_pop_f = foreign_launch_f * gap_ge_floor_f * (1.0 - gap_ge_src_f)
 
         probe_vec = jnp.stack([
@@ -507,16 +641,16 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
             foreign_launch_f * gap_ge_floor_f,          # 8 foreign_gap_ge_floor
             foreign_launch_f * gap_ge_floor_f * is_capture_f,  # 9 capture_foreign_gap_ge_floor
             foreign_launch_f * ships,                   # 10 foreign_ships_sum
-            foreign_launch_f * req_gross_here,          # 11 foreign_required_gross_sum
+            foreign_launch_f * req_alone_here,          # 11 foreign_required_gross_sum
             suff_f,                                     # 12 foreign_sufficient
             suff_f * ships,                             # 13 foreign_suff_ships_sum
-            suff_f * req_gross_here,                    # 14 foreign_suff_req_sum
+            suff_f * req_alone_here,                    # 14 foreign_suff_req_sum
             foreign_legal_f,                            # 15 foreign_legal_sum
             foreign_distinct_f,                         # 16 foreign_distinct_sum
             foreign_launch_f * req_ge_floor_f,          # 17 foreign_req_ge_floor
             suff_meas_f,                                # 18 foreign_suff_meas
             suff_meas_f * ships,                        # 19 foreign_suff_meas_ships_sum
-            suff_meas_f * req_gross_here,               # 20 foreign_suff_meas_req_sum
+            suff_meas_f * req_alone_here,               # 20 foreign_suff_meas_req_sum
             foreign_probe_f * gap_ge_src_f,             # 21 foreign_dec_gap_ge_src
             foreign_launch_f * gap_ge_src_f,            # 22 foreign_gap_ge_src
             capture_legal_pop_f,                        # 23 foreign_capture_legal_pop
@@ -578,35 +712,12 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     sampled_target_idx = jnp.take_along_axis(
         candidate_indices, sampled_cand_slot[:, None], axis=1
     ).squeeze(-1)
-    sampled_capture_legal = jnp.take_along_axis(
-        capture_legal_mask, sampled_cand_slot[:, None], axis=1
+    sampled_capture_sufficiency = jnp.take_along_axis(
+        capture_sufficiency, sampled_cand_slot[:, None], axis=1
     ).squeeze(-1)
     sampled_tgt_is_mine = is_mine[sampled_target_idx]
 
     log_probs = jnp.where(is_active_agent, target_log_prob + ship_log_prob, 0.0)
-
-    # --- COMA counterfactual per-planet advantage (target-choice dimension) ---
-    # Q over each planet's candidate target slots, conditioned on the global
-    # summary + a leave-one-out encoding of every OTHER planet's chosen action.
-    # baseline = E_pi[Q] marginalizes THIS planet's target choice; the advantage
-    # Q_chosen - baseline is high only when this planet's specific target beat
-    # what it would have done on average given its siblings' actions -> teaches
-    # division of labor. Precomputed from behavior-policy params and stored as a
-    # fixed advantage, then BLENDED with the temporal GAE advantage in
-    # ppo_update_step (it is a refinement, not a replacement — on its own it
-    # carries no reward signal at all).
-    coma_q = model.apply(
-        params, embeddings, pooled_summary, sampled_cand_slot, ship_action,
-        is_active_agent, method=model.coma_q,
-    )  # (MAX_PLANETS, MAX_VISIBLE_TARGETS)
-    # Same effective mask the actor sampled under, so the baseline marginalizes
-    # over exactly the distribution that produced the action.
-    target_probs = jax.nn.softmax(mask_target_score(raw_target_score, target_mask), axis=-1)
-    coma_baseline = jnp.sum(target_probs * coma_q, axis=-1)  # (MAX_PLANETS,)
-    coma_q_chosen = jnp.take_along_axis(
-        coma_q, sampled_cand_slot[:, None], axis=1
-    ).squeeze(-1)  # (MAX_PLANETS,)
-    coma_adv = jnp.where(is_active_agent, coma_q_chosen - coma_baseline, 0.0)
 
     # ships_to_send is already zeroed where no intercept exists (see claim_step),
     # so shot_found is folded in twice here — harmless, and keeps the launch
@@ -639,10 +750,10 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     # necessarily almost all HALF/ALL. That was a composition artifact, not evidence
     # that the garrison-fraction actions were driving the redundancy.
     chosen_friendly_win = jnp.take_along_axis(
-        friendly_in_window, sampled_cand_slot[:, None], axis=1
+        friendly_inbound, sampled_cand_slot[:, None], axis=1
     ).squeeze(-1)
     chosen_required_gross = jnp.take_along_axis(
-        required_gross, sampled_cand_slot[:, None], axis=1
+        required_alone, sampled_cand_slot[:, None], axis=1
     ).squeeze(-1)
     redundant_inbound = (
         can_launch
@@ -659,16 +770,20 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
     transition_data = dict(
         candidate_features=candidate_features,
         candidate_mask=candidate_mask,
-        capture_legal_mask=capture_legal_mask,
+        capture_sufficiency=capture_sufficiency,
         target_mask=target_mask,
         pooled_summary=pooled_summary,
         sampled_cand_slot=sampled_cand_slot,
         ship_action=ship_action,
         is_active_agent=is_active_agent,
+        # Every planet we own at the step start has a value trace and accrues
+        # attributed reward, even with nothing in vision to act on. Strictly
+        # wider than is_active_agent, and the critic's mask rather than the
+        # actor's.
+        is_agent_alive=is_mine,
         ship_action_mask=ship_action_mask,
         old_log_prob=log_probs,
-        old_value=state_value,
-        old_coma_adv=coma_adv,
+        old_value=planet_value,
         sampled_tgt_is_mine=sampled_tgt_is_mine,
         # Diagnostic-only (not consumed by PPO): the concrete target planet each
         # source chose, whether it actually launched, and whether that launch was

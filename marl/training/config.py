@@ -99,7 +99,7 @@ NUM_OWNERSHIP_FEATURES = MAX_AGENTS + 1  # [self, opp1, opp2, opp3, neutral]
 # forecast_future_ownership uses the ownership-onehot pattern separately).
 # UPDATE THIS as you finalize which forecast channels get added — treat as the
 # current running total, verify it matches pairwise_features.py's actual stack.
-NUM_SCALAR_FEATURES = 28  # 26 original + 2 new scalar forecast channels (instability, loss_risk)
+NUM_SCALAR_FEATURES = 30  # 26 original + 2 forecast (instability, loss_risk) + 2 static/orbiting flags (source, target)
 NUM_FEATURES = NUM_SCALAR_FEATURES + NUM_OWNERSHIP_FEATURES
 
 # ============================================================

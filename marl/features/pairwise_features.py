@@ -200,6 +200,12 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
         0.0, (state.angular_velocity * matrix_travel_steps) / jnp.pi,
     ), 0.0, 1.0)
 
+    # Static/orbiting flag on both axes. matrix_uncertainty above gates on the
+    # same predicate, but target-side only and confounded with travel time.
+    static_f = is_static_planet.astype(jnp.float32)
+    source_is_static = jnp.broadcast_to(static_f[:, None], (MAX_PLANETS, MAX_PLANETS))
+    target_is_static = jnp.broadcast_to(static_f[None, :], (MAX_PLANETS, MAX_PLANETS))
+
     source_ships_abs = jnp.minimum(src_ships / 500.0, 1.0)
     net_enemy_threat_src = jnp.maximum(enemy_near[:, None] - friendly_near[:, None], 0.0)
     source_threat = jnp.minimum(net_enemy_threat_src / (src_ships + 1.0), 1.0)
@@ -273,7 +279,8 @@ def compute_pairwise_features(state, self_player: jnp.ndarray, num_agents: jnp.n
         bcast(jnp.asarray(time_remaining)), bcast(source_loss_risk_col[:, None]),
         bcast(source_local_balance[:, None]), target_holdability, reinforcement_value,
         comet_risk, same_turn_intent,
-        forecast_instability_row, forecast_loss_risk_col,   # NEW: channels 27, 28
+        forecast_instability_row, forecast_loss_risk_col,   # channels 26, 27
+        source_is_static, target_is_static,                 # NEW: channels 28, 29
     ], axis=-1)
 
     assert scalar_features.shape[-1] == NUM_SCALAR_FEATURES, \

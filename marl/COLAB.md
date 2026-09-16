@@ -23,7 +23,7 @@ os.environ['WANDB_API_KEY'] = userdata.get('WANDB_API_KEY')   # or !wandb login
 
 if not os.path.isdir('/content/OrbitWars'):
     subprocess.run(['git', 'clone', '--depth', '1',
-                    '--branch', 'feat/marl-cooperation-attention-coma',
+                    '--branch', 'main',
                     f"https://{userdata.get('GH_TOKEN')}@github.com/Farbodtabaei/OrbitWars.git",
                     '/content/OrbitWars'], check=True)
 
@@ -81,7 +81,7 @@ from google.colab import userdata
 import subprocess
 tok = userdata.get('GH_TOKEN')
 subprocess.run(['git', 'clone', '--depth', '1',
-                '--branch', 'feat/marl-cooperation-attention-coma',
+                '--branch', 'main',
                 f'https://{tok}@github.com/Farbodtabaei/OrbitWars.git',
                 '/content/OrbitWars'], check=True)
 ```
@@ -217,8 +217,9 @@ NUM_ENVS x ROLLOUT_STEPS x MAX_AGENTS x MAX_PLANETS x MAX_VISIBLE_TARGETS x NUM_
 held live while PPO also holds its backward activations. If you OOM on a 15 GB T4, halve
 `NUM_ENVS` in `training/train.py` (64 → 32) — it is linear in that buffer and the cheapest
 lever. Do not raise `NUM_MINIBATCHES` above 128 expecting a memory win; it is already set to
-128 specifically so the COMA critic graph fits without XLA rematerialization, which had
-tripled iteration time.
+128 specifically so the critic graph fits without XLA rematerialization, which had tripled
+iteration time. The per-planet critic that replaced the counterfactual Q-head is ~10x
+smaller, so 128 is now likely more than needed; measure before lowering it.
 
 Hyperparameters are plain module constants, so edit them in the file (or `sed` them in a cell)
 — unlike `CHECKPOINT_DIR` they are read at use time, so patching `train.NUM_ENVS` from a
@@ -229,10 +230,10 @@ notebook *does* work if you import and call `train.train()` rather than shelling
 ## 6. Sanity check before committing GPU hours
 
 ```python
-!python tests/fixes_smoke_test.py    # 82 assertions, ~1 min on CPU
+!python tests/fixes_smoke_test.py    # 84 assertions, ~1 min on CPU
 ```
 
-If that is green the action space, mask replay, and credit blending are intact. Running it on
+If that is green the action space, mask replay, and per-planet credit are intact. Running it on
 Colab is also a cheap end-to-end check that the install resolved.
 
 ---
@@ -248,6 +249,6 @@ params, _, it = load_checkpoint(RUN_DIR + '/checkpoints/checkpoint_000199.pkl')
 print('loaded iteration', it)
 ```
 
-Checkpoints are **not** portable across architecture changes — the attention and COMA phases
-each changed the parameter tree, so a checkpoint only loads into the code revision that wrote
-it. Note the commit alongside the run.
+Checkpoints are **not** portable across architecture changes — the attention, credit, and
+feature phases each changed the parameter tree or the input width, so a checkpoint only loads
+into the code revision that wrote it. Note the commit alongside the run.
