@@ -114,22 +114,22 @@ NUM_SHIP_ACTIONS = 4
 # ============================================================
 # Reward shaping (training/reward.py)
 # ============================================================
-SHIP_VALUE_COEF = 1.0
+SHIP_VALUE_COEF = 0.5
 SHIP_VALUE_NORM = 50.0        # normalizes ship-count deltas to a reasonable RL reward scale
 PLANET_COUNT_COEF = 0.65 # was 0.5
-PRODUCTION_COEF = 0.5 # was 0.2 -- production growth is the compounding quantity, so
+PRODUCTION_COEF = 0.85 # was 0.2 -- production growth is the compounding quantity, so
                       # weight it closer to planet count; watch r_production against
                       # r_planet_count in W&B, since a planet capture moves BOTH.
 
 STEP_PENALTY = 0.003           # small constant per-step cost, encourages decisive play
-DENIAL_COEF = 0.65 # was 0.5
+DENIAL_COEF = 0.3 # was 0.5
 REINFORCEMENT_BONUS_COEF = 0.0 # was 0.3 
 REINFORCEMENT_WASTE_PENALTY_COEF = 0.0 # was 0.5
-CAPTURE_VALUE_COEF = 0.05
+CAPTURE_VALUE_COEF = 0.01
 LARGE_TARGET_SHIP_THRESHOLD = 30.0
 
-TERMINAL_ELIMINATION_WIN_REWARD = 25.0  # last opponent planet taken
+TERMINAL_ELIMINATION_WIN_REWARD = 45.0  # last opponent planet taken
 TERMINAL_TIMEOUT_WIN_REWARD = 5.0       # leading at max steps, enemy still alive
 TERMINAL_LOSS_REWARD = -10.0
 TERMINAL_TIE_REWARD = 0.0
-EARLY_WIN_COEF = 15.0  # added on elimination: 15 * (steps_left / episode_steps)
+EARLY_WIN_COEF = 50.0  # added on elimination: 15 * (steps_left / episode_steps)
