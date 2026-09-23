@@ -15,6 +15,7 @@ weights/
 *.pth
 *.pkl
 *.ckpt
+checkpoints*/
 
 immitation-training/dataset_cache.pt
 
@@ -43,6 +44,10 @@ Thumbs.db
 *.tmp
 tmp/
 temp/
+
+# wandb
+wandb/
+wandb.env
 
 # Un-ignore the embedded kaggle-environments package: broad rules above (*.html,
 # replays/, .claude/) otherwise drop real vendored package files (skills, visualizer,

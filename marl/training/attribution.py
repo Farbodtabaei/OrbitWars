@@ -16,7 +16,6 @@ from engine.orbit_wars_jax import (
     sweep_fleets_with_planets, update_comet_positions, check_expired_comets,
     remove_expired_comets, resolve_combat, check_termination,
 )
-from training.config import MAX_PLANETS
 
 
 def step_with_arrivals(state, actions, rng_key):
@@ -62,7 +61,17 @@ def step_with_arrivals(state, actions, rng_key):
     return state, rewards, terminated, arrivals
 
 
-def delivered_ships_matrix(arrivals, player_id: jnp.ndarray) -> jnp.ndarray:
+def source_slot_onehot(from_ids, planets, planet_mask) -> jnp.ndarray:
+    """(N, MAX_PLANETS) one-hot of the slot holding each fleet's source planet.
+
+    from_planet_id is an engine planet ID, not a slot: comets take IDs past the
+    initial planets (up to 45 seen) while sitting in lower slots, so indexing slots by
+    ID dropped or misrouted comet-launched fleets.
+    """
+    return ((from_ids[:, None] == planets[None, :, 0]) & planet_mask[None, :]).astype(jnp.float32)
+
+
+def delivered_ships_matrix(arrivals, player_id: jnp.ndarray, planets, planet_mask) -> jnp.ndarray:
     """(MAX_PLANETS, MAX_PLANETS) — ships player_id delivered to target t from
     source planet s this step, indexed [target, source].
 
@@ -71,15 +80,12 @@ def delivered_ships_matrix(arrivals, player_id: jnp.ndarray) -> jnp.ndarray:
     """
     arrival_matrix, fleets = arrivals
     owner_f = fleets[:, 1]
-    from_id_f = fleets[:, 5]
     ships_f = fleets[:, 6]
 
     mine_f = (owner_f == player_id.astype(jnp.float32)).astype(jnp.float32)
     # (target, fleet): ships this fleet of mine delivered to that target
     contrib = arrival_matrix.astype(jnp.float32) * (mine_f * ships_f)[None, :]
-    # (fleet, source): one-hot of from_planet_id
-    src_onehot = (from_id_f[:, None] == jnp.arange(MAX_PLANETS)[None, :]).astype(jnp.float32)
-    return contrib @ src_onehot
+    return contrib @ source_slot_onehot(fleets[:, 5], planets, planet_mask)
 
 
 def capture_credit_fractions(delivered: jnp.ndarray, eligible_source: jnp.ndarray):

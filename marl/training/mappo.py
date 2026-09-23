@@ -10,10 +10,35 @@ from models.policy_network import mask_target_score
 from training.config import MIN_SOURCE_SHIPS
 
 CLIP_EPS = 0.2
-VALUE_COEF = 0.5
-ENTROPY_COEF = 0.01
+# 0.25, not the usual 0.5: returns are raw and the terminal bonus is large against a
+# per-step std well under 1, so the value gradient outweighs the policy gradient by
+# roughly an order of magnitude. The ~0.25 explained_variance this was first sized
+# against is stale -- it now runs ~0.78 -- so 0.5 is worth retrying once the reward
+# changes below have settled. Actor and critic share the trunk, so this coefficient
+# also sets how much of the shared representation value regression owns.
+VALUE_COEF = 0.25
+# 0.01 let the policy collapse onto WAIT: entropy fell 2.46 -> 1.78 while wait_frac
+# rose 0.55 -> 0.94, monotonically, in every run. The league then showed the learner
+# losing 9 games in 10 to its OWN earlier, higher-entropy checkpoints -- so this is
+# degradation from exploration collapse, not convergence to a better equilibrium.
+# It is also why four separate reward changes did nothing: they altered the value of
+# attacking, and a policy that has stopped sampling attacks cannot learn from that.
+ENTROPY_COEF = 0.03
 GAE_LAMBDA = 0.95
-GAMMA = 0.99
+# 0.997, not 0.99, against EPISODE_STEPS=500. At 0.99 the horizon is ~100 steps, so
+# the terminal reward was discounted to 0.99**300 ~ 0.05 from mid-game and no
+# magnitude could make it visible -- the policy could only see the dense shaping.
+GAMMA = 0.997
+# Team returns have std ~55 (68% of games end in a +-45..95 elimination); scaled to ~5.5,
+# the range the per-planet critic was tuned for. The policy term is scale-free.
+VALUE_TARGET_SCALE = 0.1
+# Weight of the normalized TEAM advantage added to the normalized per-planet one.
+# Per-planet credit alone was measured biased at the take/wait margin (-1.0 reward units
+# at ckpt 149); team credit alone never trained the ship head (entropy stayed ~0.96x
+# uniform for 400 iters) because one advantage shared by ~15 planets is too diluted.
+# 1.0 keeps the per-planet signal at full strength and adds enough outcome signal to
+# turn the measured take/wait bias around.
+W_TEAM = 1.0
 
 
 class Transition(NamedTuple):
@@ -29,8 +54,10 @@ class Transition(NamedTuple):
     ship_action_mask: jnp.ndarray                # (MAX_PLANETS, NUM_SHIP_ACTIONS) bool
     old_log_prob: jnp.ndarray                    # (MAX_PLANETS,) float32
     old_value: jnp.ndarray                         # (MAX_PLANETS,) float32 — per-planet V
+    old_team_heads: jnp.ndarray                    # (MAX_PLANETS,) float32 — see team_value
     sampled_tgt_is_mine: jnp.ndarray                # (MAX_PLANETS,) bool
     reward: jnp.ndarray                               # (MAX_PLANETS,) float32 — attributed
+    team_reward: jnp.ndarray                          # () float32 — the player's reward
     done: jnp.ndarray                                   # () bool
 
 
@@ -42,8 +69,16 @@ def _safe_entropy(logits: jnp.ndarray, axis=-1) -> jnp.ndarray:
     return -jnp.sum(p * log_p, axis=axis)
 
 
-def compute_gae(rewards, values, alive_next, dones, last_value,
-                gamma: float = GAMMA, lam: float = GAE_LAMBDA):
+def team_value(planet_values, alive):
+    """The player's V: the mean of its owned planets' heads, each of which predicts the
+    team value from its own vantage. A mean, not a sum, so the value gradient does not
+    grow with planet count and crowd the policy out of the global-norm clip."""
+    alive_f = alive.astype(jnp.float32)
+    return jnp.sum(planet_values * alive_f, axis=-1) / jnp.maximum(jnp.sum(alive_f, axis=-1), 1.0)
+
+
+def compute_planet_gae(rewards, values, alive_next, dones, last_value,
+                       gamma: float = GAMMA, lam: float = GAE_LAMBDA):
     """Per-planet GAE. Each source planet carries its OWN trace over its own
     attributed reward stream, which is what makes the temporal credit per-agent:
     a capture that lands 30 steps after the launch flows back to the planet that
@@ -56,11 +91,25 @@ def compute_gae(rewards, values, alive_next, dones, last_value,
 
     A planet's trace terminates when the planet changes hands, exactly as an
     episode's does on `done`: the reward booked for losing it is that trace's
-    final reward, with no bootstrap past it. Otherwise a lost planet's value
-    would be estimated from a future it no longer has.
+    final reward, with no bootstrap past it.
     """
     cont = (1.0 - dones[:, None].astype(jnp.float32)) * alive_next.astype(jnp.float32)
+    return _gae_scan(rewards, values, cont, last_value, gamma, lam)
 
+
+def compute_team_gae(rewards, values, dones, last_value,
+                     gamma: float = GAMMA, lam: float = GAE_LAMBDA):
+    """Team GAE for one player. rewards, values, dones: (T,); last_value: ().
+
+    Supplies what per-planet traces measurably miss: a planet's loss lands on its own
+    trace while its capture's value -- the new planet's future and, above all, the game
+    outcome -- is split across the team or dropped. The trace ends only at `done`.
+    """
+    return _gae_scan(rewards, values, 1.0 - dones.astype(jnp.float32), last_value, gamma, lam)
+
+
+def _gae_scan(rewards, values, cont, last_value, gamma, lam):
+    """Backward GAE over a leading time axis; any trailing shape."""
     def scan_body(carry, x):
         next_value, next_advantage = carry
         reward, value, c = x
@@ -142,9 +191,9 @@ def apply_ship_action_mask(ship_logits, ship_action_mask):
 
 
 def recompute_log_probs_and_value(model, params, t: Transition):
-    raw_target_score, embeddings, new_value = model.apply(
+    raw_target_score, embeddings, new_value, new_team_heads = model.apply(
         params, t.candidate_features, t.candidate_mask, t.capture_sufficiency, t.pooled_summary,
-        t.is_active_agent,
+        t.is_active_agent, with_team_value=True,
     )
 
     # Replay the EXACT effective candidate set the behaviour policy sampled
@@ -189,22 +238,24 @@ def recompute_log_probs_and_value(model, params, t: Transition):
     new_log_prob = jnp.where(t.is_active_agent, target_log_prob + ship_log_prob, 0.0)
     entropy = jnp.where(t.is_active_agent, target_entropy + ship_entropy, 0.0)
 
-    return new_log_prob, new_value, entropy
+    return new_log_prob, new_value, new_team_heads, entropy
 
 
-def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns: jnp.ndarray):
+def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray,
+             returns: jnp.ndarray, team_returns: jnp.ndarray):
     """
     batch: Transition with leading axis (BATCH,) over flattened (env, player, step).
-    advantages: (BATCH, MAX_PLANETS) — per-planet advantage from the per-planet
-      GAE, already normalized over active-planet entries by the caller.
-    returns: (BATCH, MAX_PLANETS) — per-planet return G_t^i (raw, NOT normalized),
-      the regression target for that planet's value head.
+    advantages: (BATCH, MAX_PLANETS) — blended per-planet + team advantage, already
+      normalized over active-planet entries by the caller.
+    returns: (BATCH, MAX_PLANETS) — per-planet return G_t^i (raw), target of `critic`.
+    team_returns: (BATCH,) — the player's scaled team return, target of team_value.
 
-    Objective = clipped per-planet policy loss + per-planet V loss + entropy bonus.
+    Objective = clipped per-planet policy loss + both V losses + entropy bonus.
     No tactic-specific bonus term (avoids biasing strategy).
     """
-    def per_sample(t: Transition, adv, ret):
-        new_log_prob, new_value, entropy = recompute_log_probs_and_value(model, params, t)
+    def per_sample(t: Transition, adv, ret, team_ret):
+        new_log_prob, new_value, new_team_heads, entropy = recompute_log_probs_and_value(
+            model, params, t)
 
         # Two different populations. The POLICY only applies to planets that chose
         # an action; the CRITIC applies to every planet we owned at the step start,
@@ -220,27 +271,38 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
         # nothing to any loss term and are excluded from the batch averaging.
         player_active = jnp.any(t.is_active_agent).astype(jnp.float32)
 
-        # Per-planet surrogate: each planet's ratio is weighted by ITS OWN
-        # advantage, derived from ITS OWN attributed reward trace.
+        # Per-planet ratio, weighted by that planet's blended (own + team) advantage.
         ratio = jnp.exp(new_log_prob - t.old_log_prob)           # (MAX_PLANETS,)
         surr1 = ratio * adv                                       # adv: (MAX_PLANETS,)
         surr2 = jnp.clip(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv
         policy_loss = -jnp.sum(jnp.minimum(surr1, surr2) * active_f) / n_active
 
-        # Per-planet value regression. Raw `ret`, no clip, masked so the critic
-        # never fits a planet we did not own (or a phantom player).
-        value_loss = (
-            0.5 * jnp.sum(jnp.square(new_value - ret) * alive_f) / n_alive
-        ) * player_active
+        # Schulman's low-variance KL estimator, and the share of planets whose ratio
+        # left the trust region. These say whether an update was destructive; the
+        # loss terms alone cannot, since a clipped step and a tiny step look alike.
+        log_ratio = new_log_prob - t.old_log_prob
+        approx_kl = jnp.sum(
+            (jnp.exp(log_ratio) - 1.0 - log_ratio) * active_f
+        ) / n_active
+        clip_frac = jnp.sum(
+            (jnp.abs(ratio - 1.0) > CLIP_EPS).astype(jnp.float32) * active_f
+        ) / n_active
+
+        # Per-planet value regression, masked so the critic never fits a planet we did
+        # not own, plus the team value regression on the owned planets' mean team head.
+        planet_value_loss = 0.5 * jnp.sum(jnp.square(new_value - ret) * alive_f) / n_alive
+        team_value_loss = 0.5 * jnp.square(team_value(new_team_heads, t.is_agent_alive) - team_ret)
+        value_loss = (planet_value_loss + team_value_loss) * player_active
 
         entropy_bonus = jnp.sum(entropy * active_f) / n_active
 
         total = (policy_loss + VALUE_COEF * value_loss
                  - ENTROPY_COEF * entropy_bonus)
-        return total, (policy_loss, value_loss, entropy_bonus, player_active)
+        return total, (policy_loss, value_loss, entropy_bonus, player_active,
+                       approx_kl, clip_frac)
 
-    losses, (p_losses, v_losses, ents, actives) = jax.vmap(per_sample)(
-        batch, advantages, returns
+    losses, (p_losses, v_losses, ents, actives, kls, clips) = jax.vmap(per_sample)(
+        batch, advantages, returns, team_returns
     )
 
     # Active-masked mean: average every term over real-player samples only.
@@ -255,6 +317,8 @@ def ppo_loss(model, params, batch: Transition, advantages: jnp.ndarray, returns:
         "policy_loss": jnp.sum(p_losses * actives) / n_active_samples,
         "value_loss": jnp.sum(v_losses * actives) / n_active_samples,
         "entropy": jnp.sum(ents * actives) / n_active_samples,
+        "approx_kl": jnp.sum(kls * actives) / n_active_samples,
+        "clip_frac": jnp.sum(clips * actives) / n_active_samples,
     }
     return total_loss, info
 
@@ -271,8 +335,8 @@ def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
     it preserves the relative ordering of a player's planets within a step, which
     is the credit signal, while removing only the global scale.
 
-    NOTE: returns are deliberately NOT normalized — the value head regresses raw
-    returns to stay scale-coherent with raw GAE / raw rewards."""
+    NOTE: returns are not normalized; per-planet ones are raw, team ones are scaled
+    by VALUE_TARGET_SCALE."""
     mask_f = mask.astype(jnp.float32)
     n = jnp.maximum(jnp.sum(mask_f), 1.0)
     mean = jnp.sum(advantages * mask_f) / n
@@ -281,11 +345,18 @@ def normalize_advantages_masked(advantages: jnp.ndarray, mask: jnp.ndarray,
 
 
 def ppo_update_step(model, params, opt_state, optimizer, batch: Transition,
-                     advantages: jnp.ndarray, returns: jnp.ndarray):
-    # advantages, returns: (BATCH, MAX_PLANETS), from the per-planet GAE.
-    advantages = normalize_advantages_masked(advantages, batch.is_active_agent)
+                     advantages: jnp.ndarray, returns: jnp.ndarray,
+                     team_advantages: jnp.ndarray, team_returns: jnp.ndarray):
+    # advantages, returns: (BATCH, MAX_PLANETS) per planet; team_*: (BATCH,) per player-step.
+    # Each is normalized on its own, so W_TEAM is a ratio of unit-variance signals.
+    planet_adv = normalize_advantages_masked(advantages, batch.is_active_agent)
+    team_adv = normalize_advantages_masked(
+        jnp.broadcast_to(team_advantages[:, None], batch.is_active_agent.shape),
+        batch.is_active_agent)
+    blended = planet_adv + W_TEAM * team_adv
     grad_fn = jax.value_and_grad(ppo_loss, argnums=1, has_aux=True)
-    (loss, info), grads = grad_fn(model, params, batch, advantages, returns)
+    (loss, info), grads = grad_fn(model, params, batch, blended, returns, team_returns)
+    info["grad_norm"] = optax.global_norm(grads)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)
     new_params = optax.apply_updates(params, updates)
     return new_params, new_opt_state, info

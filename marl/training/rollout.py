@@ -428,10 +428,14 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
 
     pooled_summary = build_pooled_summary(features_full, valid_mask)
 
-    raw_target_score, embeddings, planet_value = model.apply(
+    # Static check: checkpoints from before the team critic still act.
+    with_team = "team_critic" in params["params"]
+    model_out = model.apply(
         params, candidate_features, candidate_mask, capture_sufficiency, pooled_summary,
-        is_active_agent,
+        is_active_agent, with_team_value=with_team,
     )
+    raw_target_score, embeddings, planet_value = model_out[:3]
+    team_heads = model_out[3] if with_team else planet_value
 
     # Ship logits for EVERY (source, candidate) pair up front, so the sequential
     # claim scan below contains no network calls — only cheap array ops. This is
@@ -621,6 +625,16 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         # launch level (beside foreign_gap_ge_floor).
         gap_ge_src_f = (gap >= src).astype(jnp.float32)
 
+        # THE hoarding metric. wait_frac conflates own-target waits and waits where
+        # nothing was takeable (correct: accumulate toward MIN_SOURCE_SHIPS) with the
+        # only case that is actually hoarding -- a capture was on the table and was
+        # declined. CAPTURE is in ship_mask only when resolve_capture_size says the
+        # send flips the target at its own arrival, so this is a WINNABLE attack.
+        is_wait_f = (ship_action == SHIP_ACTION_WAIT).astype(jnp.float32)
+        winnable_f = (
+            foreign_probe_f * ship_mask[SHIP_ACTION_CAPTURE].astype(jnp.float32)
+        )
+
         # DENOMINATOR GUARD: CAPTURE is legal on a foreign target only when the gap
         # clears the floor AND falls short of the garrison, so capture_share_foreign
         # and _gap_ge_floor are measured over populations where CAPTURE is partly
@@ -655,6 +669,8 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
             foreign_launch_f * gap_ge_src_f,            # 22 foreign_gap_ge_src
             capture_legal_pop_f,                        # 23 foreign_capture_legal_pop
             capture_legal_pop_f * is_capture_f,         # 24 capture_foreign_capture_legal
+            winnable_f,                                 # 25 foreign_winnable
+            winnable_f * is_wait_f,                     # 26 foreign_winnable_declined
         ])
 
         return (committed, key), (slot, ship_action, target_lp, ship_lp, eff_mask,
@@ -686,7 +702,8 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
      foreign_legal_sum, foreign_distinct_sum, foreign_req_ge_floor,
      foreign_suff_meas, foreign_suff_meas_ships_sum, foreign_suff_meas_req_sum,
      foreign_dec_gap_ge_src, foreign_gap_ge_src, foreign_capture_legal_pop,
-     capture_foreign_capture_legal) = jnp.sum(probe_vec_o, axis=0)
+     capture_foreign_capture_legal,
+     foreign_winnable, foreign_winnable_declined) = jnp.sum(probe_vec_o, axis=0)
 
     def unsort(vals, dtype):
         """Scan emits results in `order`; put each planet's result back at its
@@ -784,6 +801,7 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         ship_action_mask=ship_action_mask,
         old_log_prob=log_probs,
         old_value=planet_value,
+        old_team_heads=team_heads,
         sampled_tgt_is_mine=sampled_tgt_is_mine,
         # Diagnostic-only (not consumed by PPO): the concrete target planet each
         # source chose, whether it actually launched, and whether that launch was
@@ -846,9 +864,31 @@ def act_for_player(model, params, state, self_player, num_agents, rng,
         foreign_gap_ge_src=foreign_gap_ge_src,
         foreign_capture_legal_pop=foreign_capture_legal_pop,
         capture_foreign_capture_legal=capture_foreign_capture_legal,
+        foreign_winnable=foreign_winnable,
+        foreign_winnable_declined=foreign_winnable_declined,
     )
 
     return action_block, transition_data
+
+
+def act_for_all_players_pooled(model, per_player_params, state, num_agents, rng,
+                                forecast_instability, forecast_fleet_loss_risk):
+    """act_for_all_players, but every player slot carries its OWN params.
+
+    per_player_params: a params pytree whose every leaf has a leading MAX_AGENTS
+    axis, so slot i is played by per_player_params[i]. This is what lets the
+    learner face a frozen past checkpoint instead of an exact copy of itself --
+    against a mirror the expected value of every policy is 0 by symmetry, so no
+    reward term can produce a gradient.
+    """
+    player_ids = jnp.arange(MAX_AGENTS)
+    rngs = jax.random.split(rng, MAX_AGENTS)
+
+    return jax.vmap(
+        act_for_player,
+        in_axes=(None, 0, None, 0, None, 0, None, None),
+    )(model, per_player_params, state, player_ids, num_agents, rngs,
+      forecast_instability, forecast_fleet_loss_risk)
 
 
 def act_for_all_players(model, params, state, num_agents, rng,

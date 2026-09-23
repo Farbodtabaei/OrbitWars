@@ -1,18 +1,10 @@
-"""
-Top-level MAPPO training loop: batches many envs via jax.vmap, collects a
-fixed-length rollout window per iteration (auto-resetting any env whose
-episode ends mid-window), computes per-(env,player) GAE, flattens into
-minibatches, and runs several PPO epochs per iteration.
-
-Includes periodic checkpointing (params + opt_state + iteration number) so
-a multi-hour run can be resumed after a crash/interruption instead of
-losing all progress.
-"""
+"""MAPPO training loop: vmapped env batch, fixed-length rollout, PPO epochs, checkpoints."""
 import os
 import time
 import pickle
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import sys
 import uuid
@@ -20,56 +12,55 @@ import wandb
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from training.config import MAX_AGENTS, MAX_PLANETS, NUM_FEATURES, MAX_VISIBLE_TARGETS, FORECAST_STEPS, LARGE_TARGET_SHIP_THRESHOLD, SHIP_ACTION_CAPTURE
+from training.config import MAX_AGENTS, MAX_PLANETS, NUM_FEATURES, MAX_VISIBLE_TARGETS, FORECAST_STEPS, LARGE_TARGET_SHIP_THRESHOLD, SHIP_ACTION_CAPTURE, NUM_SHIP_ACTIONS
 from engine.orbit_wars_jax import init_game_state_jax, Configuration
 from models.policy_network import ActorCritic, TRUNK_HIDDEN
-from training.rollout import act_for_all_players
+from training.rollout import act_for_all_players, act_for_all_players_pooled
 from training.attribution import step_with_arrivals
 from training.reward import (
     compute_all_player_rewards, compute_all_players_per_planet_rewards,
     is_elimination_terminal, REWARD_TERM_KEYS,
 )
 from physics.forecast import run_discounted_forecast
-from training.mappo import Transition, compute_gae, ppo_update_step
+from training.mappo import (
+    Transition, compute_planet_gae, compute_team_gae, ppo_update_step, team_value,
+    VALUE_TARGET_SCALE, W_TEAM,
+)
 from training.metrics import compute_double_targeting, compute_termination_stats
 
-# ============================================================
 # Hyperparameters
-# ============================================================
 NUM_ENVS = 64
 ROLLOUT_STEPS = 128
 PPO_EPOCHS = 4
-NUM_MINIBATCHES = 128  # 8 -> 64 (OOM fix) -> 128 to keep the PPO backward peak
-                       # in memory. The per-planet critic that replaced the
-                       # counterfactual Q-head is ~10x smaller, so this could
-                       # likely come back down; left alone until measured.
+NUM_MINIBATCHES = 64  # Sized to keep the PPO backward peak in memory (~3.2GB at 64).
 LEARNING_RATE = 3e-4
+MAX_GRAD_NORM = 0.5
+
+# --- League self-play -------------------------------------------------------
+# Player 0 learns; the other slots are played by a FROZEN past checkpoint drawn
+# from a pool. Training against a live mirror makes the game exactly symmetric,
+# so E[terminal] = 0 for every policy and no reward shaping can break the tie --
+# three separate reward interventions all collapsed to the same ~12-planet,
+# 95%-WAIT standoff. A frozen opponent does not adapt, so out-expanding it
+# actually pays and the gradient stops cancelling.
+LEARNER_PLAYER_ID = 0
+POOL_SIZE = 10           # frozen checkpoints retained
+POOL_ADD_EVERY = 10      # iterations between snapshots into the pool
 NUM_ITERATIONS = 400
 EPISODE_STEPS = 500
 COMET_SPEED = 4.0
 NUM_AGENTS_PER_GAME = 2
 
-# ============================================================
 # Checkpointing
-# ============================================================
-# Overridable by env var because the two call sites take it as a DEFAULT ARGUMENT,
-# and Python binds defaults at def time -- so reassigning train.CHECKPOINT_DIR from a
-# notebook after import silently does nothing and the run writes to the ephemeral
-# local dir anyway. On Colab point this at Drive:
-#   os.environ["ORBITWARS_CHECKPOINT_DIR"] = "/content/drive/MyDrive/orbitwars/checkpoints"
 CHECKPOINT_DIR = os.environ.get("ORBITWARS_CHECKPOINT_DIR", "checkpoints")
 CHECKPOINT_EVERY = 25          # save every 25 iterations
 KEEP_LAST_N_CHECKPOINTS = 5    # rolling window, avoid unbounded disk usage
 RESUME_FROM_CHECKPOINT = True  # if a checkpoint exists, resume from it automatically
 
-# ============================================================
 # W&B config
-# ============================================================
 WANDB_PROJECT = "orbit-wars-marl"
 WANDB_RUN_NAME = None  # None = auto-generated; set a string to name it explicitly
-# "online" (needs internet), "offline" (syncs later via `wandb sync`), or "disabled".
-# Read from the env because wandb.init(mode=...) takes precedence over wandb's own
-# WANDB_MODE env var -- without this, setting WANDB_MODE in a Colab cell is ignored.
+# "online", "offline" (syncs later via `wandb sync`), or "disabled".
 WANDB_MODE = os.environ.get("WANDB_MODE", "online")
 
 
@@ -89,8 +80,7 @@ def build_model_and_params(rng):
     dummy_candidate_mask = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
     dummy_capture_sufficiency = jnp.zeros((MAX_PLANETS, MAX_VISIBLE_TARGETS), dtype=bool)
     dummy_pooled_summary = jnp.zeros((2 * NUM_FEATURES,))
-    # selected_embedding is now 2*hidden_dim wide: trunk embedding concatenated
-    # with the attended source-context (see ActorCritic.__call__).
+    # selected_embedding is 2*hidden_dim: trunk embedding + attended source context.
     dummy_selected_embedding = jnp.zeros((MAX_PLANETS, 2 * hidden_dim))
     dummy_capture_sufficiency = jnp.zeros((MAX_PLANETS,), dtype=bool)
     dummy_source_active_mask = jnp.zeros((MAX_PLANETS,), dtype=bool)
@@ -105,15 +95,12 @@ def build_model_and_params(rng):
 
 
 def save_checkpoint(params, opt_state, iteration: int, checkpoint_dir: str = CHECKPOINT_DIR):
-    """Saves params + opt_state + iteration number to disk via pickle.
-    JAX arrays pickle fine (they support __reduce__ via numpy conversion
-    under the hood) — no special serialization library needed for this."""
+    """Saves params + opt_state + iteration number to disk via pickle."""
     os.makedirs(checkpoint_dir, exist_ok=True)
     path = os.path.join(checkpoint_dir, f"checkpoint_{iteration:06d}.pkl")
     tmp_path = path + ".tmp"
 
-    # Write to a temp file then rename — atomic on POSIX filesystems, so a
-    # crash mid-write can't leave a corrupted checkpoint file at the real path.
+    # Temp file then rename, so a crash mid-write cannot corrupt the real path.
     with open(tmp_path, "wb") as f:
         pickle.dump({
             "params": jax.device_get(params),      # move off-GPU before pickling
@@ -155,13 +142,7 @@ def load_checkpoint(path: str):
 
 
 def _rescue_save(params, opt_state, last_completed: int, last_saved: int):
-    """Best-effort checkpoint when the loop exits abnormally.
-
-    Guarded, and deliberately never allowed to raise: make_train_step donates the
-    params/opt_state buffers, so if the jitted step itself was what failed (an
-    OOM, typically) those buffers are already invalidated and pickling them would
-    throw a second, misleading error on top of the real one.
-    """
+    """Best-effort checkpoint when the loop exits abnormally."""
     if last_completed < 0:
         print("  [nothing to save -- no iteration completed yet]")
         return
@@ -177,18 +158,7 @@ def _rescue_save(params, opt_state, last_completed: int, last_saved: int):
 
 
 def get_or_create_wandb_run_id(checkpoint_dir: str = CHECKPOINT_DIR):
-    """Returns a W&B run id that is STABLE across resumes.
-
-    wandb.init(resume="allow") can only rejoin a run if it is given that run's
-    id, and the id has to survive the process that created it. This persists it
-    as a file next to the checkpoints, so "resume training" and "resume the W&B
-    run" recover from the same directory.
-
-    Without this, resuming silently started a brand-new W&B run: the id was a
-    fresh uuid4 on a cold start (never written down, so unrecoverable) and None
-    on a resume -- and id=None makes wandb mint another random id, which
-    resume="allow" then has nothing to attach to.
-    """
+    """Returns a W&B run id that is STABLE across resumes."""
     os.makedirs(checkpoint_dir, exist_ok=True)
     path = os.path.join(checkpoint_dir, "wandb_run_id")
     if os.path.exists(path):
@@ -203,35 +173,7 @@ def get_or_create_wandb_run_id(checkpoint_dir: str = CHECKPOINT_DIR):
 
 
 def _compute_capture_stats(state, raw_next_state, action_blocks, transition_data, num_agents):
-    """
-    Three INDEPENDENT counters over large planets. Deliberately NOT a success rate.
-
-    large_attempted is an ACTION count, over decisions this step. The flip counters are
-    an OUTCOME count, over planets, resolving fleets launched many steps earlier. They
-    are different populations measured at different times, so their ratio is not a
-    conversion rate of any kind: with `attempted` drifting 450 -> 200 while the flips
-    hold at 20-40, a flat ratio is two unrelated counts happening to move together.
-    Read the counts; the old large_capture_success_rate was deleted for exactly this.
-
-    ATTRIBUTING A FLIP TO THE ACTION THAT CAUSED IT IS NOT POSSIBLE HERE. It would need
-    arrival provenance — which fleet landed, from which source, chosen under which ship
-    action — and step_game's `info` carries none: a flip is observable only as an owner
-    change on the planet array. Manufacturing an attribution by correlating this step's
-    CAPTURE decisions with this step's flips would be wrong by an ETA's worth of delay
-    (and the fleets that flip a planet were typically chosen under a DIFFERENT ship
-    action, since ALL now carries most of the mass). So the honest thing is separate
-    counters, named for what they count.
-
-    The previous `succeeded` also had two defects beyond the population mismatch:
-      * `was_not_active_player = prev_owner >= num_agents` combined with
-        `| (prev_owner == -1)` admitted only NEUTRAL and dead-slot planets at
-        num_agents == 2, so taking a large planet from the live opponent — the thing
-        the metric was named after — never incremented it.
-      * it counted ANY owner change, including LOSSES of our own large planets to the
-        opponent, which inflated a "success" counter with failures.
-    Both are fixed by requiring the NEW owner to be an active player and splitting the
-    PREVIOUS owner into neutral vs opponent.
-    """
+    """Three independent large-planet counters: attempts, and flips from neutral/opponent."""
     target_ships_abs = jnp.take_along_axis(
         transition_data["candidate_features"][..., 6],
         transition_data["sampled_cand_slot"][..., None],
@@ -251,27 +193,36 @@ def _compute_capture_stats(state, raw_next_state, action_blocks, transition_data
     # GAINED by one of the players we are training (not merely "changed hands").
     gained_by_active = (new_owner >= 0.0) & (new_owner < n)
     conquered = ownership_changed & was_large & gained_by_active
-    # -0.5 rather than == -1: owner is a float column, so use the same threshold the
-    # rest of the pipeline uses for neutral.
+    # -0.5 rather than == -1: owner is a float column.
     flips_from_neutral = jnp.sum(conquered & (prev_owner < -0.5))
     flips_from_opponent = jnp.sum(conquered & (prev_owner >= 0.0) & (prev_owner < n))
 
     return attempted, flips_from_neutral, flips_from_opponent
 
 
-def step_one_env(model, params, state, rng):
+def step_one_env(model, params, opp_params, state, rng):
     num_agents = jnp.int32(NUM_AGENTS_PER_GAME)
 
     forecast_instability, forecast_fleet_loss_risk, _ = run_discounted_forecast(state)
 
     rng, act_rng, step_rng, reset_rng = jax.random.split(rng, 4)
-    action_blocks, transition_data = act_for_all_players(
-        model, params, state, num_agents, act_rng, forecast_instability, forecast_fleet_loss_risk
+    # Slot LEARNER_PLAYER_ID plays the live params; every other slot plays the
+    # frozen opponent drawn from the pool.
+    is_learner_slot = jnp.arange(MAX_AGENTS) == LEARNER_PLAYER_ID
+    per_player_params = jax.tree_util.tree_map(
+        lambda lp, op: jnp.where(
+            is_learner_slot.reshape((MAX_AGENTS,) + (1,) * lp.ndim),
+            jnp.broadcast_to(lp, (MAX_AGENTS,) + lp.shape),
+            jnp.broadcast_to(op, (MAX_AGENTS,) + op.shape),
+        ),
+        params, opp_params,
+    )
+    action_blocks, transition_data = act_for_all_players_pooled(
+        model, per_player_params, state, num_agents, act_rng,
+        forecast_instability, forecast_fleet_loss_risk
     )
 
-    # step_with_arrivals, not step_game: identical physics (asserted bit-for-bit in
-    # tests/attribution_test.py), but it hands back the arrival matrix the engine
-    # discards, which is what makes per-source-planet reward attribution possible.
+    # step_with_arrivals: same physics as step_game, but returns the arrival matrix.
     raw_next_state, engine_rewards, engine_terminated, arrivals = step_with_arrivals(
         state, action_blocks, step_rng
     )
@@ -284,9 +235,8 @@ def step_one_env(model, params, state, rng):
     max_steps_reached = raw_next_state.step >= raw_next_state.episode_steps
     terminated = engine_terminated | elimination | max_steps_reached
 
-    # Team scalar (logging + the per-term W&B panels) and the per-planet
-    # decomposition PPO actually trains on. tests/per_planet_reward_test.py
-    # asserts the second sums back to the first.
+    # Both train PPO: the per-planet decomposition for local credit, the team scalar for
+    # the outcome it dilutes (mappo.W_TEAM).
     rewards, reward_terms = compute_all_player_rewards(
         state, raw_next_state, num_agents, terminated, elimination
     )
@@ -295,6 +245,10 @@ def step_one_env(model, params, state, rng):
     )
 
     def make_transition(player_idx):
+        # Non-learner slots still ACT (they drive the environment) but must not
+        # LEARN. Zeroing both masks routes them out of every loss term, the GAE
+        # trace and the action metrics via machinery that already exists.
+        is_learner = player_idx == LEARNER_PLAYER_ID
         return Transition(
             candidate_features=transition_data["candidate_features"][player_idx],
             candidate_mask=transition_data["candidate_mask"][player_idx],
@@ -303,20 +257,22 @@ def step_one_env(model, params, state, rng):
             pooled_summary=transition_data["pooled_summary"][player_idx],
             sampled_cand_slot=transition_data["sampled_cand_slot"][player_idx],
             ship_action=transition_data["ship_action"][player_idx],
-            is_active_agent=transition_data["is_active_agent"][player_idx],
-            is_agent_alive=transition_data["is_agent_alive"][player_idx],
+            is_active_agent=transition_data["is_active_agent"][player_idx] & is_learner,
+            is_agent_alive=transition_data["is_agent_alive"][player_idx] & is_learner,
             ship_action_mask=transition_data["ship_action_mask"][player_idx],
             old_log_prob=transition_data["old_log_prob"][player_idx],
             old_value=transition_data["old_value"][player_idx],
+            old_team_heads=transition_data["old_team_heads"][player_idx],
             sampled_tgt_is_mine=transition_data["sampled_tgt_is_mine"][player_idx],
             reward=per_planet_rewards[player_idx],
+            team_reward=rewards[player_idx],
             done=terminated,
         )
 
     transitions = jax.vmap(make_transition)(jnp.arange(MAX_AGENTS))
 
     # --- diagnostic metrics (do not feed PPO) ---
-    (same_target_redundant, same_window_bucketed, same_window_exact,
+    (_same_target_redundant, same_window_bucketed, same_window_exact,
      cross_step_redundant, total_launches,
      co_arriving_launches, co_overkill, co_massing,
      co_insufficient) = compute_double_targeting(
@@ -328,54 +284,57 @@ def step_one_env(model, params, state, rng):
     terminated_f, elim_f, elim_frac_left = compute_termination_stats(
         terminated, elimination, raw_next_state.step, raw_next_state.episode_steps
     )
+    # What the agents actually control. Nothing else logged here says whether the
+    # policy is gaining ground, only how it is behaving while it does.
+    owner = raw_next_state.planets[:, 1]
+    live = raw_next_state.planet_mask
+    active = jnp.arange(MAX_AGENTS) < num_agents
+    held = (owner[None, :] == jnp.arange(MAX_AGENTS)[:, None].astype(jnp.float32)) & live[None, :]
+    held = held & active[:, None]
+    n_active = jnp.maximum(num_agents.astype(jnp.float32), 1.0)
+
+    # Against a frozen opponent this is a REAL skill signal: unlike planets_held
+    # or early_win_rate (both symmetric by construction under a mirror), the
+    # learner can genuinely lead it.
+    owner_f = raw_next_state.planets[:, 1]
+    learner_planets = jnp.sum(((owner_f == float(LEARNER_PLAYER_ID)) & live).astype(jnp.float32))
+    opp_planets = jnp.sum(
+        ((owner_f != float(LEARNER_PLAYER_ID)) & (owner_f >= 0)
+         & (owner_f < num_agents.astype(jnp.float32)) & live).astype(jnp.float32)
+    )
+    learner_ahead = terminated & (learner_planets > opp_planets)
+
     step_metrics = {
-        # Reward that no source planet could be held responsible for, already
-        # split equally over the player's planets. If this climbs, the structural
-        # attribution is degrading into a shared reward and the whole per-planet
-        # credit story is quietly weakening — so it is logged, not assumed small.
+        "learner_ahead": learner_ahead.astype(jnp.float32),
+        "learner_planets": learner_planets,
+        "opp_planets": opp_planets,
+        "planets_held": jnp.sum(held.astype(jnp.float32)) / n_active,
+        "production_held": jnp.sum(jnp.where(held, raw_next_state.planets[None, :, 6], 0.0)) / n_active,
+        "ships_held": jnp.sum(jnp.where(held, raw_next_state.planets[None, :, 5], 0.0)) / n_active,
+        "neutral_planets": jnp.sum((owner < -0.5) & live).astype(jnp.float32),
+        # Reward no source planet could be held responsible for; a rise means the
+        # attribution is degrading into a shared reward.
         "unattributed_reward": jnp.sum(jnp.abs(unattributed)),
-        # Its denominator, logged beside it: a share is unreadable without the
-        # population it is a share OF.
+        # Its denominator, logged beside it.
         "abs_team_reward": jnp.sum(jnp.abs(rewards)),
         "large_attempted": large_attempted,
         "large_flips_neutral": large_flips_neutral,
         "large_flips_opponent": large_flips_opponent,
-        "same_target_redundant": same_target_redundant,
         "same_window_bucketed": same_window_bucketed,
         "same_window_exact": same_window_exact,
         "cross_step_redundant": cross_step_redundant,
         "total_launches": total_launches,
-        # Joint-sufficiency split of the co-arriving launches: massing vs overkill vs
-        # jointly-hopeless. These three PARTITION co_arriving_launches exactly, and are
-        # what disambiguates a rise in same_window_exact.
+        # Joint-sufficiency split of co-arriving launches; these three partition it.
         "co_arriving_launches": co_arriving_launches,
         "co_overkill": co_overkill,
         "co_massing": co_massing,
         "co_insufficient": co_insufficient,
-        # Total ships committed to launches, so mean fleet size can be logged —
-        # the direct readout on whether the size-1 trickle is gone.
+        # Total ships committed, so mean fleet size can be logged.
         "ships_launched": jnp.sum(transition_data["ships_launched"]),
-        # Ship-action size degeneracy. Already reduced to per-player scalars in the
-        # rollout, so these just sum over player slots.
-        "size_probe_count": jnp.sum(transition_data["size_probe_count"]),
-        "distinct_sizes_sum": jnp.sum(transition_data["distinct_sizes_sum"]),
-        "legal_actions_sum": jnp.sum(transition_data["legal_actions_sum"]),
-        "aliased_count": jnp.sum(transition_data["aliased_count"]),
         "foreign_probe_count": jnp.sum(transition_data["foreign_probe_count"]),
         "aliased_foreign_count": jnp.sum(transition_data["aliased_foreign_count"]),
         "foreign_launches": jnp.sum(transition_data["foreign_launches"]),
-        "capture_foreign": jnp.sum(transition_data["capture_foreign"]),
-        "foreign_gap_ge_floor": jnp.sum(transition_data["foreign_gap_ge_floor"]),
-        "capture_foreign_gap_ge_floor": jnp.sum(
-            transition_data["capture_foreign_gap_ge_floor"]
-        ),
-        "foreign_ships_sum": jnp.sum(transition_data["foreign_ships_sum"]),
-        "foreign_required_gross_sum": jnp.sum(
-            transition_data["foreign_required_gross_sum"]
-        ),
         "foreign_sufficient": jnp.sum(transition_data["foreign_sufficient"]),
-        "foreign_suff_ships_sum": jnp.sum(transition_data["foreign_suff_ships_sum"]),
-        "foreign_suff_req_sum": jnp.sum(transition_data["foreign_suff_req_sum"]),
         "foreign_legal_sum": jnp.sum(transition_data["foreign_legal_sum"]),
         "foreign_distinct_sum": jnp.sum(transition_data["foreign_distinct_sum"]),
         "foreign_req_ge_floor": jnp.sum(transition_data["foreign_req_ge_floor"]),
@@ -387,22 +346,27 @@ def step_one_env(model, params, state, rng):
             transition_data["foreign_suff_meas_req_sum"]
         ),
         "foreign_dec_gap_ge_src": jnp.sum(transition_data["foreign_dec_gap_ge_src"]),
-        "foreign_gap_ge_src": jnp.sum(transition_data["foreign_gap_ge_src"]),
         "foreign_capture_legal_pop": jnp.sum(
             transition_data["foreign_capture_legal_pop"]
         ),
         "capture_foreign_capture_legal": jnp.sum(
             transition_data["capture_foreign_capture_legal"]
         ),
+        # Learner slot only, like wait_frac: summing over slots would average the
+        # learner with the frozen opponent and blur the regression this measures.
+        "foreign_winnable": transition_data["foreign_winnable"][LEARNER_PLAYER_ID],
+        "foreign_winnable_declined": transition_data["foreign_winnable_declined"][LEARNER_PLAYER_ID],
         "terminated": terminated_f,
         "elim_terminated": elim_f,
         "elim_frac_left": elim_frac_left,
     }
-    # REWARD DECOMPOSITION: each shaping term summed over player slots, in reward
-    # units (see training.reward.compute_reward_terms). Inactive slots are already
-    # zeroed there, so this is a plain sum. Seven extra float32 scalars per
-    # (step, env) -- the same shape the other step_metrics already carry.
+    # Each shaping term summed over player slots, in reward units.
     step_metrics.update({k: jnp.sum(v) for k, v in reward_terms.items()})
+    # r_denial and r_terminal are zero-sum across players, so their MEAN is 0 by
+    # construction and says nothing. Log the magnitude beside them or the panels
+    # are flat lines whatever the policy does.
+    step_metrics["abs_r_denial"] = jnp.sum(jnp.abs(reward_terms["r_denial"]))
+    step_metrics["abs_r_terminal"] = jnp.sum(jnp.abs(reward_terms["r_terminal"]))
 
     reset_state = reset_one_env(reset_rng)
     next_state = jax.tree_util.tree_map(
@@ -412,12 +376,13 @@ def step_one_env(model, params, state, rng):
     return next_state, transitions, rng, step_metrics
 
 
-def collect_rollout(model, params, states, rngs):
-    vmapped_step = jax.vmap(step_one_env, in_axes=(None, None, 0, 0))
+def collect_rollout(model, params, opp_params, states, rngs):
+    vmapped_step = jax.vmap(step_one_env, in_axes=(None, None, None, 0, 0))
 
     def scan_body(carry, _):
         states, rngs = carry
-        next_states, transitions, next_rngs, step_metrics = vmapped_step(model, params, states, rngs)
+        next_states, transitions, next_rngs, step_metrics = vmapped_step(
+            model, params, opp_params, states, rngs)
         return (next_states, next_rngs), (transitions, step_metrics)
 
     (final_states, final_rngs), (rollout, rollout_metrics) = jax.lax.scan(
@@ -436,62 +401,54 @@ def bootstrap_values(model, params, states):
         _, transition_data = act_for_all_players(
             model, params, state, num_agents, rng, forecast_instability, forecast_fleet_loss_risk
         )
-        # The alive mask comes back too: the last step's GAE needs to know which
-        # planets are still ours after the window, or it would bootstrap a
-        # planet that has already changed hands.
-        return transition_data["old_value"], transition_data["is_agent_alive"]
+        # The alive mask comes back too, so the last step's GAE does not bootstrap
+        # a planet that has already changed hands, and the team value averages owned heads.
+        return (transition_data["old_value"], transition_data["is_agent_alive"],
+                transition_data["old_team_heads"])
 
     return jax.vmap(value_for_env)(states)
 
 
-def compute_all_gae(rollout: Transition, final_values, final_alive):
-    """Per-planet GAE. Leaves are (ROLLOUT_STEPS, NUM_ENVS, MAX_AGENTS, MAX_PLANETS);
-    compute_gae wants time first, so vmap over (env, player) and move the axes."""
+def compute_all_gae(rollout: Transition, final_values, final_alive, final_team_heads):
+    """Per-planet GAE over (ROLLOUT_STEPS, NUM_ENVS, MAX_AGENTS, MAX_PLANETS) leaves, and
+    team GAE over (ROLLOUT_STEPS, NUM_ENVS, MAX_AGENTS) player-steps."""
     alive = rollout.is_agent_alive
-    # Planet i's trace continues into t+1 only if it is still ours there. The
-    # final entry comes from the bootstrap state, past the end of the window.
+    # Planet i's trace continues into t+1 only if it is still ours there.
     alive_next = jnp.concatenate([alive[1:], final_alive[None]], axis=0)
 
-    to_ep = lambda x: jnp.moveaxis(x, 0, 2)   # (T,E,A,P) -> (E,A,T,P)
-    r_t, v_t, an_t = to_ep(rollout.reward), to_ep(rollout.old_value), to_ep(alive_next)
-    d_t = jnp.moveaxis(rollout.done, 0, -1)   # (T,E,A) -> (E,A,T)
+    to_ep = lambda x: jnp.moveaxis(x, 0, 2)    # (T,E,A,...) -> (E,A,T,...)
+    back = lambda x: jnp.moveaxis(x, 2, 0)
+    planet_fn = jax.vmap(jax.vmap(compute_planet_gae))
+    adv_p, ret_p = planet_fn(to_ep(rollout.reward), to_ep(rollout.old_value), to_ep(alive_next),
+                             to_ep(rollout.done), final_values)
 
-    gae_fn = jax.vmap(jax.vmap(compute_gae, in_axes=(0, 0, 0, 0, 0)), in_axes=(0, 0, 0, 0, 0))
-    adv_t, ret_t = gae_fn(r_t, v_t, an_t, d_t, final_values)
+    team_fn = jax.vmap(jax.vmap(compute_team_gae))
+    adv_t, ret_t = team_fn(to_ep(rollout.team_reward * VALUE_TARGET_SCALE),
+                           to_ep(team_value(rollout.old_team_heads, alive)),
+                           to_ep(rollout.done), team_value(final_team_heads, final_alive))
+    return back(adv_p), back(ret_p), back(adv_t), back(ret_t)
 
-    advantages = jnp.moveaxis(adv_t, 2, 0)
-    returns = jnp.moveaxis(ret_t, 2, 0)
-    return advantages, returns
 
-
-def flatten_batch(rollout: Transition, advantages, returns):
+def flatten_batch(rollout: Transition, *arrays):
     def flatten_leaf(x):
         return x.reshape((-1,) + x.shape[3:])
 
     flat_rollout = jax.tree_util.tree_map(flatten_leaf, rollout)
-    flat_advantages = flatten_leaf(advantages)
-    flat_returns = flatten_leaf(returns)
-    return flat_rollout, flat_advantages, flat_returns
+    return (flat_rollout,) + tuple(flatten_leaf(a) for a in arrays)
 
 
 def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
-    """
-    Returns a single jax.jit-compiled function performing one FULL training
-    iteration: rollout collection -> bootstrap -> GAE -> flatten -> shuffled
-    minibatch PPO epochs. model/optimizer are closed over (not passed as
-    jitted args, since they aren't JAX array pytrees in the relevant sense
-    for optimizer, and re-tracing per model identity is fine since model is
-    fixed for the whole training run).
-    """
-    def train_step(params, opt_state, states, rngs, shuffle_rng):
-        states, rollout, rngs, rollout_metrics = collect_rollout(model, params, states, rngs)
-        final_values, final_alive = bootstrap_values(model, params, states)
-        advantages, returns = compute_all_gae(rollout, final_values, final_alive)
+    """One jitted iteration: rollout, bootstrap, GAE, flatten, shuffled minibatch PPO."""
+    def train_step(params, opt_state, opp_params, states, rngs, shuffle_rng):
+        states, rollout, rngs, rollout_metrics = collect_rollout(
+            model, params, opp_params, states, rngs)
+        final_values, final_alive, final_team_heads = bootstrap_values(model, params, states)
+        advantages, returns, team_advantages, team_returns = compute_all_gae(
+            rollout, final_values, final_alive, final_team_heads)
 
-        # (BATCH, MAX_PLANETS): every planet carries its own advantage from its own
-        # attributed reward trace, so the clipped surrogate weights each source
-        # planet's ratio by what that planet actually accomplished.
-        flat_rollout, flat_advantages, flat_returns = flatten_batch(rollout, advantages, returns)
+        # (BATCH, MAX_PLANETS) per planet; (BATCH,) per player-step for the team terms.
+        (flat_rollout, flat_advantages, flat_returns, flat_team_adv,
+         flat_team_ret) = flatten_batch(rollout, advantages, returns, team_advantages, team_returns)
 
         batch_size = flat_returns.shape[0]
         minibatch_size = batch_size // num_minibatches
@@ -504,10 +461,9 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
                 params, opt_state = carry
                 idx = jax.lax.dynamic_slice_in_dim(perm, mb_i * minibatch_size, minibatch_size)
                 mb_transitions = jax.tree_util.tree_map(lambda x: x[idx], flat_rollout)
-                mb_adv = flat_advantages[idx]
-                mb_ret = flat_returns[idx]
                 params, opt_state, info = ppo_update_step(
-                    model, params, opt_state, optimizer, mb_transitions, mb_adv, mb_ret
+                    model, params, opt_state, optimizer, mb_transitions,
+                    flat_advantages[idx], flat_returns[idx], flat_team_adv[idx], flat_team_ret[idx],
                 )
                 return (params, opt_state), info
 
@@ -521,19 +477,42 @@ def make_train_step(model, optimizer, num_minibatches: int, ppo_epochs: int):
             epoch_body, (params, opt_state), epoch_rngs
         )
 
-        # all_infos leaves have shape (ppo_epochs, num_minibatches) — take the
-        # very last update's metrics for logging, and also the mean across
-        # the whole iteration for a smoother signal.
+        # all_infos leaves are (ppo_epochs, num_minibatches): log the last and the mean.
         last_info = jax.tree_util.tree_map(lambda x: x[-1, -1], all_infos)
         mean_info = jax.tree_util.tree_map(lambda x: jnp.mean(x), all_infos)
 
-        return params, opt_state, states, rngs, rollout, last_info, mean_info, rollout_metrics
+        # Critic quality on the pre-update values. The value head regresses RAW
+        # returns, so value_loss is unreadable on its own: it moves with the return
+        # scale as much as with the fit. 1.0 is perfect, 0.0 is no better than
+        # predicting the mean, negative is worse than that.
+        def explained(ret, pred, mask):
+            n = jnp.maximum(jnp.sum(mask), 1.0)
+            ret_var = jnp.sum(jnp.square(ret - jnp.sum(ret * mask) / n) * mask) / n
+            resid = ret - pred
+            resid_var = jnp.sum(jnp.square(resid - jnp.sum(resid * mask) / n) * mask) / n
+            return 1.0 - resid_var / jnp.maximum(ret_var, 1e-8)
 
-    # donate params + opt_state: train_step returns fresh copies and the caller
-    # immediately rebinds them, so their input buffers can be reused in-place.
-    # This drops the optimizer-update peak (no full extra param/adam-state copy),
-    # giving XLA more headroom -> less rematerialization -> faster. Numerically
-    # identical to non-donated execution.
+        alive_f = flat_rollout.is_agent_alive.astype(jnp.float32)
+        explained_variance = explained(flat_returns, flat_rollout.old_value, alive_f)
+        # Team critic, over learner player-steps that own a planet.
+        explained_variance_team = explained(
+            flat_team_ret, team_value(flat_rollout.old_team_heads, flat_rollout.is_agent_alive),
+            jnp.any(flat_rollout.is_agent_alive, axis=-1).astype(jnp.float32))
+
+        # Reduced here rather than by returning `rollout`, which is ~1.9GB of
+        # candidate_features the caller does not need.
+        n_slots = rollout.team_reward.size
+        mean_reward = jnp.sum(rollout.team_reward) / n_slots
+        ship_action_counts = jnp.sum(
+            jax.nn.one_hot(rollout.ship_action, NUM_SHIP_ACTIONS, dtype=jnp.float32)
+            * rollout.is_active_agent[..., None],
+            axis=(0, 1, 2, 3),
+        )
+
+        return (params, opt_state, states, rngs, mean_reward, ship_action_counts,
+                explained_variance, explained_variance_team, last_info, mean_info, rollout_metrics)
+
+    # donate params + opt_state: their input buffers can be reused in-place.
     return jax.jit(train_step, donate_argnums=(0, 1))
 
 
@@ -542,7 +521,12 @@ def train():
     rng, model_rng, env_rng = jax.random.split(rng, 3)
 
     model, params = build_model_and_params(model_rng)
-    optimizer = optax.adam(LEARNING_RATE)
+    # grad_norm spikes to ~3x baseline; unclipped they survive only as corrupted
+    # Adam moments, which is a slow leak rather than a visible failure.
+    optimizer = optax.chain(
+        optax.clip_by_global_norm(MAX_GRAD_NORM),
+        optax.adam(LEARNING_RATE),
+    )
     opt_state = optimizer.init(params)
 
     start_iteration = 0
@@ -555,8 +539,7 @@ def train():
             opt_state = jax.device_put(loaded_opt_state)
             start_iteration = loaded_iteration + 1
 
-    # A STABLE id, read back from the checkpoint dir on a resume, so resuming
-    # training rejoins the same W&B run instead of starting a fresh one.
+    # A stable id, read back from the checkpoint dir, so a resume rejoins the same run.
     run_id = get_or_create_wandb_run_id()
     print(f"W&B: mode={WANDB_MODE}, run id={run_id}"
           + (f", resuming at iteration {start_iteration}" if start_iteration else ""))
@@ -575,6 +558,9 @@ def train():
             "num_iterations": NUM_ITERATIONS,
             "forecast_steps": FORECAST_STEPS,
             "num_agents_per_game": NUM_AGENTS_PER_GAME,
+            "credit_assignment": "hybrid",
+            "w_team": W_TEAM,
+            "value_target_scale": VALUE_TARGET_SCALE,
         },
     )
 
@@ -585,10 +571,17 @@ def train():
     train_step_fn = make_train_step(model, optimizer, NUM_MINIBATCHES, PPO_EPOCHS)
     shuffle_rng_master = jax.random.PRNGKey(999 + start_iteration)
 
-    # Crash/interrupt bookkeeping. Without this, Ctrl-C or an OOM lost every
-    # iteration since the last scheduled save (up to CHECKPOINT_EVERY - 1 of
-    # them) and never called wandb.finish(), leaving the run marked running
-    # forever online and its offline directory unfinalized.
+    # Frozen opponents live on the HOST, not the GPU: 10 snapshots would be ~23MB
+    # of device memory we do not have to spare, and one transfer per iteration is
+    # nothing against a ~30s step. Empty pool -> mirror play, which is only the
+    # first POOL_ADD_EVERY iterations.
+    # Seeded BEFORE the loop so opp_params always comes from a host copy. Passing
+    # the live `params` as the opponent would alias a buffer that train_step
+    # donates (donate_argnums=(0, 1)), which JAX rejects outright.
+    opponent_pool = [jax.device_get(params)]
+    pool_rng = np.random.default_rng(0)
+
+    # Crash/interrupt bookkeeping, so Ctrl-C or an OOM still checkpoints and closes W&B.
     last_completed = start_iteration - 1
     last_saved = start_iteration - 1
     exit_code = 0
@@ -597,343 +590,178 @@ def train():
             t0 = time.time()
             shuffle_rng_master, shuffle_rng = jax.random.split(shuffle_rng_master)
 
-            params, opt_state, states, step_rngs, rollout, last_info, mean_info, rollout_metrics = train_step_fn(
-                params, opt_state, states, step_rngs, shuffle_rng
+            # device_put of a host copy, never the live params: see the pool seed above.
+            opp_idx = int(pool_rng.integers(len(opponent_pool)))
+            opp_params = jax.device_put(opponent_pool[opp_idx])
+
+            (params, opt_state, states, step_rngs, mean_reward, ship_action_counts,
+             explained_variance, explained_variance_team, last_info, mean_info,
+             rollout_metrics) = train_step_fn(
+                params, opt_state, opp_params, states, step_rngs, shuffle_rng
             )
             jax.block_until_ready(params)
 
             elapsed = time.time() - t0
-            mean_reward = float(jnp.mean(rollout.reward))
+            mean_reward = float(mean_reward)
 
-            ship_action_counts = jnp.bincount(
-                rollout.ship_action[rollout.is_active_agent], length=4  # HALF, ALL, CAPTURE, WAIT
-            )
-            total_active = jnp.maximum(jnp.sum(ship_action_counts), 1)
+            def _sum(k):
+                return float(jnp.sum(rollout_metrics[k]))
 
-            # REWARD DECOMPOSITION, per player-slot-step so the six shaping terms plus
-            # r_terminal sum to EXACTLY mean_reward. That closure is the point: it makes
-            # the panels auditable, and it is why the denominator is every slot rather
-            # than every ACTIVE slot -- mean_reward averages over rollout.reward's full
-            # (steps, envs, MAX_AGENTS) extent, dead slots included. Both are therefore
-            # diluted by the same MAX_AGENTS / NUM_AGENTS_PER_GAME factor (2x at present),
-            # which cancels in every share and every cross-term comparison. Multiply by
-            # that factor for the per-active-agent magnitude.
-            #
-            # HOW TO USE THESE: read each term's magnitude against the others, not its
-            # sign. A term two orders of magnitude below the rest is not shaping
-            # anything, and its coefficient is free to raise; a term dominating
-            # r_terminal is shaping harder than the outcome it is a proxy for, which is
-            # how a proxy becomes the objective. r_step_penalty is constant by
-            # construction (-STEP_PENALTY) and is the natural yardstick.
-            _n_slots = float(rollout_metrics["r_terminal"].size * MAX_AGENTS)
-            reward_term_means = {
-                k: float(jnp.sum(rollout_metrics[k]) / _n_slots)
-                for k in REWARD_TERM_KEYS
-            }
-            # Closure check, logged rather than asserted: this is float32 summation over
-            # ~1e6 terms in two different orders, so it will not be exactly 0, but it
-            # should stay at rounding scale. A real drift means a reward term was added
-            # outside compute_reward_terms and the decomposition is lying.
-            reward_decomp_residual = mean_reward - sum(reward_term_means.values())
+            def _ratio(num, den):
+                return float(num / den) if den > 0 else 0.0
 
-            # --- cooperation + early-win diagnostics (aggregated over the rollout) ---
-            total_terminations = jnp.maximum(jnp.sum(rollout_metrics["terminated"]), 1.0)
-            total_eliminations = jnp.sum(rollout_metrics["elim_terminated"])
-            total_launches = jnp.maximum(jnp.sum(rollout_metrics["total_launches"]), 1.0)
-            # early_win_rate: of games that FINISHED this rollout, the fraction won
-            # by elimination (a wipe) rather than dragging to timeout.
-            early_win_rate = float(total_eliminations / total_terminations)
-            # elim_earliness: mean fraction of the clock still left at the wipe.
-            elim_earliness = float(
-                jnp.sum(rollout_metrics["elim_frac_left"]) / jnp.maximum(total_eliminations, 1.0)
-            )
-            # double_target_frac: fraction of launched fleets that redundantly pile
-            # onto a target a sibling already covers — WITHIN a step and actually
-            # CO-ARRIVING (exact ETA test) plus ACROSS steps against fleets already in
-            # flight. The claim ledger targets the first; arrival-window sizing targets
-            # the second. This is the headline number.
-            same_target_redundant = jnp.sum(rollout_metrics["same_target_redundant"])
-            same_window_bucketed = jnp.sum(rollout_metrics["same_window_bucketed"])
-            same_window_exact = jnp.sum(rollout_metrics["same_window_exact"])
-            cross_step_redundant = jnp.sum(rollout_metrics["cross_step_redundant"])
-            double_target_frac = float((same_window_exact + cross_step_redundant) / total_launches)
-            same_window_double_frac = float(same_window_exact / total_launches)
-            cross_step_double_frac = float(cross_step_redundant / total_launches)
-            # NOTE ON THE DENOMINATOR: cross_step_redundant is now FOREIGN-only (see
-            # rollout.py's redundant_inbound), while total_launches includes own-target
-            # reinforcement — which is ~74% of launches. So this fraction understates the
-            # rate among the launches it can describe by ~4x. It is kept on total_launches
-            # for continuity with the recorded baselines; read a CHANGE in it as a change
-            # in genuine foreign redundancy, not as a per-attack rate.
-            # same_target_double_frac counts same-step shared targets IGNORING arrival
-            # time, i.e. the old definition. Kept because the difference against
-            # same_window_double_frac is the sequenced-assault volume: launches at one
-            # target from different ranges, which the bucketed ledger deliberately
-            # allows. A rise here with same_window flat is coordination, not waste.
-            same_target_double_frac = float(same_target_redundant / total_launches)
-            # bucket_leakage_*: co-arriving overkill the LEDGER cannot see, because the
-            # pair straddles a claim-bucket edge. Guaranteed >= 0 (same-bucket is a
-            # subset of co-arriving, as long as CLAIM_BUCKET_WIDTH-1 <=
-            # ARRIVAL_WINDOW_HALF). If this grows while same_window_double_frac is flat,
-            # the ledger's fixed-width bucketing is the thing to revisit — not the
-            # credit assignment.
-            #
-            # _frac is per launch, comparable with the other *_frac series. _share is
-            # per co-arrival, and is the one to read against a chance baseline: with
-            # ETAs roughly uniform on [0, 40) and width 8, ~0.44 of genuine co-arrivals
-            # straddle an edge with no policy behaviour involved. Near 0.44 => fixed
-            # bucketing artifact, and widening the support would buy an artifact
-            # correction, not a behavioural one. Well clear of 0.44 => the policy is
-            # actually learning to straddle edges, which is what would earn the
-            # false-saturation risk of a wider read. Treat 0.44 as a reference point,
-            # not a null: siblings aiming at one target have ETAs correlated through
-            # their distances to it, so independence does not hold.
-            bucket_leakage_frac = float(
-                (same_window_exact - same_window_bucketed) / total_launches
-            )
-            bucket_leakage_share = float(
-                (same_window_exact - same_window_bucketed) / same_window_exact
-            ) if float(same_window_exact) > 0.0 else 0.0
-            # JOINT SUFFICIENCY — the verdict on same_window_double_frac. Co-arrival by
-            # itself is ambiguous: it is the failure mode the ledger exists to suppress
-            # AND the cooperation the whole upgrade is for, and the two are
-            # indistinguishable until you ask whether the group's ships were NECESSARY.
-            # These three partition the co-arriving launches exactly, so they always sum
-            # to 1.0 and there is no clamp hiding in the split.
-            #
-            # HOW TO READ A RISE IN same_window_double_frac: massing_share up and
-            # overkill_share down is the ledger and per-planet credit working — more
-            # fleets landing together because neither could take the target alone.
-            # overkill_share up is the failure. joint_insufficient_share up is a third
-            # thing entirely, neither cooperation nor overkill but wasted aggression: a
-            # whole co-arriving group still short of the requirement, i.e. the trickle
-            # problem reappearing at group scale.
-            #
-            # overkill_share is the WITHIN-step counterpart of cross_step_double_frac and
-            # uses the same leave-one-out predicate as redundant_inbound, so the two are
-            # directly comparable; together they cover both halves of piling.
-            co_arriving_launches = jnp.sum(rollout_metrics["co_arriving_launches"])
-            _cal = jnp.maximum(co_arriving_launches, 1.0)
-            massing_share = float(jnp.sum(rollout_metrics["co_massing"]) / _cal)
-            overkill_share = float(jnp.sum(rollout_metrics["co_overkill"]) / _cal)
-            joint_insufficient_share = float(jnp.sum(rollout_metrics["co_insufficient"]) / _cal)
-            # mean_fleet_size: the direct readout on the size-1/2 trickle problem.
-            mean_fleet_size = float(jnp.sum(rollout_metrics["ships_launched"]) / total_launches)
-            # Ship-action SIZE DEGENERACY — now a REGRESSION GUARD. Distinct ship actions
-            # used to produce identical send sizes because the fleet-size floor rounded up
-            # AFTER the action was chosen; mean_distinct_sizes near 1.0 (against
-            # mean_legal_ship_actions of 2-3) meant the head was choosing among outcomes
-            # it could not distinguish, so the entropy bonus pushed toward uniform over
-            # duplicates while identical consequences earned identical credit. The floor is
-            # now a LEGALITY condition on each action's own size (no round-up anywhere),
-            # so these should sit close together. Pre-repair: 1.606 distinct of 2.243
-            # legal, ship_action_alias_frac_foreign 0.765.
-            #
-            # A small residual is EXPECTED and is a different kind: ALL and CAPTURE
-            # genuinely coincide when the gap exceeds the whole garrison, and HALF meets
-            # CAPTURE when the gap is exactly half of it. Those are coincidences of the
-            # requirement, not manufactured sizes. If the foreign series stays high,
-            # de-aliasing those surviving pairs is the follow-up.
-            #
-            # Read the _foreign series as the headline. An own-target HALF and ALL both
-            # collapse to `src` below the floor, which is a genuine degeneracy but a
-            # separate one, and own-target transfers are frequent enough to swamp the
-            # pooled figure.
-            size_probe_count = jnp.sum(rollout_metrics["size_probe_count"])
-            foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
-            _sp = jnp.maximum(size_probe_count, 1.0)
-            mean_distinct_sizes = float(jnp.sum(rollout_metrics["distinct_sizes_sum"]) / _sp)
-            mean_legal_ship_actions = float(jnp.sum(rollout_metrics["legal_actions_sum"]) / _sp)
-            ship_action_alias_frac = float(jnp.sum(rollout_metrics["aliased_count"]) / _sp)
-            ship_action_alias_frac_foreign = float(
-                jnp.sum(rollout_metrics["aliased_foreign_count"])
-                / jnp.maximum(foreign_probe_count, 1.0)
-            )
-            # PRE-REPAIR BASELINE for the two predictions the size repair has to satisfy.
-            # Logged now, before the repair, because a before/after comparison needs the
-            # before — and this run is the only chance to record it.
-            #
-            # capture_share_foreign_gap_ge_floor is the sharp one. CAPTURE is the ONLY
-            # requirement-aware ship action, and the round-up erases it exactly where
-            # gap < FLOOR. So restricted to gap >= FLOOR — where the round-up is NOT
-            # erasing it — this share is what the policy does when it genuinely has the
-            # choice. If the repair works, the unrestricted share rises toward it.
-            #
-            # The ships/required ratio is SPLIT BY SUFFICIENCY, because the pooled form
-            # conflates two opposite errors: it sits near 0.5, dominated by hopeless
-            # attacks on targets far beyond reach, which masks overkill at soft ones. So
-            # "should fall toward 1" is not even the right direction for the pooled ratio.
-            #   sufficient_share_foreign  — fraction of foreign launches that could
-            #       actually take the target. Under-sending shows up here.
-            #   overshoot_foreign         — ships/required among those that could.
-            #       Overkill shows up here, and 1.0 is the ideal.
-            # Denominator is required_GROSS, not `required`: `required` subtracts inbound
-            # friendlies and clamps at 1.0, so at a covered target it is identically 1.0
-            # and the ratio would just restate the ship count.
-            foreign_launches = jnp.sum(rollout_metrics["foreign_launches"])
-            foreign_gap_ge_floor = jnp.sum(rollout_metrics["foreign_gap_ge_floor"])
-            capture_share_foreign = float(
-                jnp.sum(rollout_metrics["capture_foreign"]) / jnp.maximum(foreign_launches, 1.0)
-            )
-            capture_share_foreign_gap_ge_floor = float(
-                jnp.sum(rollout_metrics["capture_foreign_gap_ge_floor"])
-                / jnp.maximum(foreign_gap_ge_floor, 1.0)
-            )
-            # BOTH SHARES ABOVE ARE NOW INVALID ACROSS THE gap >= src DE-ALIASING. CAPTURE
-            # is legal on a foreign target only when the gap clears the floor AND falls
-            # short of the garrison, so both denominators contain launches where CAPTURE
-            # could not have been chosen, and both shares fall MECHANICALLY. The recorded
-            # 0.372 / 0.469 readings do not compare to anything measured after that change;
-            # capture_share_foreign_capture_legal is the population that does, being
-            # exactly where the action is available.
-            foreign_capture_legal_pop = jnp.sum(rollout_metrics["foreign_capture_legal_pop"])
-            capture_share_foreign_capture_legal = float(
-                jnp.sum(rollout_metrics["capture_foreign_capture_legal"])
-                / jnp.maximum(foreign_capture_legal_pop, 1.0)
-            )
-            # The band the de-aliasing touches, MEASURED. Sufficiency is only an upper
-            # bound on it: gap is net of friendly inbound and sibling commitments, so
-            # gap >= src implies insufficiency but not conversely, with slack exactly
-            # friendly_win + already -- the two quantities the bucketed ledger and the
-            # covered gate made bite harder. Decision level is the one that predicts
-            # mean_legal_ship_actions_foreign, since that is the population it averages
-            # over.
-            gap_ge_src_share_foreign_dec = float(
-                jnp.sum(rollout_metrics["foreign_dec_gap_ge_src"])
-                / jnp.maximum(jnp.sum(rollout_metrics["foreign_probe_count"]), 1.0)
-            )
-            gap_ge_src_share_foreign = float(
-                jnp.sum(rollout_metrics["foreign_gap_ge_src"])
-                / jnp.maximum(foreign_launches, 1.0)
-            )
-            ships_over_required_foreign = float(
-                jnp.sum(rollout_metrics["foreign_ships_sum"])
-                / jnp.maximum(jnp.sum(rollout_metrics["foreign_required_gross_sum"]), 1.0)
-            )
-            sufficient_share_foreign = float(
-                jnp.sum(rollout_metrics["foreign_sufficient"]) / jnp.maximum(foreign_launches, 1.0)
-            )
-            overshoot_foreign = float(
-                jnp.sum(rollout_metrics["foreign_suff_ships_sum"])
-                / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_req_sum"]), 1.0)
-            )
+            n_steps = float(rollout_metrics["r_terminal"].size)   # ROLLOUT_STEPS * NUM_ENVS
+            n_slots = n_steps * MAX_AGENTS
 
-            # overshoot_foreign HAS A FLOOR-INDUCED LOWER BOUND and cannot reach 1.0.
-            # Wherever required_gross < MIN_SOURCE_SHIPS the smallest LEGAL foreign send
-            # already exceeds the requirement (3-ship neutral: required_gross 4, minimum
-            # legal send 10, so the ratio is >= 2.5 whatever the policy learns). There the
-            # metric measures the floor. Read req_ge_floor_share FIRST: it says how much of
-            # the foreign population survives the condition, and if it is small then
-            # overshoot_foreign is mostly floor arithmetic and only the _measurable variant
-            # is about behaviour.
-            req_ge_floor_share = float(
-                jnp.sum(rollout_metrics["foreign_req_ge_floor"])
-                / jnp.maximum(foreign_launches, 1.0)
-            )
-            overshoot_foreign_measurable = float(
-                jnp.sum(rollout_metrics["foreign_suff_meas_ships_sum"])
-                / jnp.maximum(jnp.sum(rollout_metrics["foreign_suff_meas_req_sum"]), 1.0)
-            )
+            # Per player-slot-step, same denominator as mean_reward, so the shaping
+            # terms sum to it.
+            reward_terms = {k: float(jnp.sum(rollout_metrics[k]) / n_slots) for k in REWARD_TERM_KEYS}
+            # Closure check: the team reward is the sum of its terms, so ~0 up to float32.
+            reward_residual = mean_reward - sum(reward_terms.values())
 
-            # THE HONEST COMPANION to ship_action_alias_frac. That fraction is a ratio over
-            # the legal set, so deleting actions improves it mechanically. These are the
-            # COUNTS on the foreign population, where the analytic pre-repair baseline is
-            # exactly 3.0 legal by construction (the old mask had half_ok = all_ok =
-            # has_free and capture_ok = ~mine & has_free, so every foreign decision in the
-            # probe had all three legal). If the legal count fell toward 1 the head got
-            # less aliased AND less expressive; mean_distinct_sizes_foreign against
-            # ..._old is the paired test of which.
-            foreign_probe_count = jnp.sum(rollout_metrics["foreign_probe_count"])
-            mean_legal_ship_actions_foreign = float(
-                jnp.sum(rollout_metrics["foreign_legal_sum"])
-                / jnp.maximum(foreign_probe_count, 1.0)
-            )
-            mean_distinct_sizes_foreign = float(
-                jnp.sum(rollout_metrics["foreign_distinct_sum"])
-                / jnp.maximum(foreign_probe_count, 1.0)
-            )
+            games_finished = _sum("terminated")
+            eliminations = _sum("elim_terminated")
+            launches = _sum("total_launches")
+            co_arriving = _sum("co_arriving_launches")
+            foreign_probe = _sum("foreign_probe_count")
+            foreign_launches = _sum("foreign_launches")
+            foreign_capture_legal = _sum("foreign_capture_legal_pop")
+            abs_team_reward = _sum("abs_team_reward")
 
-            wandb.log({
-                "total_loss": float(mean_info["total_loss"]),
-                "policy_loss": float(mean_info["policy_loss"]),
-                "value_loss": float(mean_info["value_loss"]),
-                "entropy": float(mean_info["entropy"]),
-                "mean_reward": mean_reward,
-                **reward_term_means,
-                "reward_decomp_residual": reward_decomp_residual,
-                # Reward the per-planet attribution could not pin on a source
-                # planet, and the |reward| it is a share of. Both raw, so a move
-                # in the share can be read as numerator or denominator.
-                "unattributed_reward_abs": float(jnp.sum(rollout_metrics["unattributed_reward"])),
-                "abs_team_reward": float(jnp.sum(rollout_metrics["abs_team_reward"])),
-                "unattributed_reward_share": float(
-                    jnp.sum(rollout_metrics["unattributed_reward"])
-                    / jnp.maximum(jnp.sum(rollout_metrics["abs_team_reward"]), 1e-6)
-                ),
-                "iteration_time_s": elapsed,
-                "ship_action_half_frac": float(ship_action_counts[0] / total_active),
-                "ship_action_all_frac": float(ship_action_counts[1] / total_active),
-                "ship_action_capture_frac": float(ship_action_counts[2] / total_active),
-                "ship_action_wait_frac": float(ship_action_counts[3] / total_active),
-                # Three INDEPENDENT counts, summed over the whole rollout. Do NOT form a
-                # ratio from them: the first is an action count over this step's decisions,
-                # the others are outcome counts over planets, resolving fleets launched many
-                # steps earlier. large_capture_success_rate was deleted for that reason (see
-                # _compute_capture_stats) -- it held ~0.10 while its denominator halved.
-                "large_capture_attempted": float(jnp.sum(rollout_metrics["large_attempted"])),
-                "large_flips_from_neutral": float(jnp.sum(rollout_metrics["large_flips_neutral"])),
-                "large_flips_from_opponent": float(jnp.sum(rollout_metrics["large_flips_opponent"])),
-                "early_win_rate": early_win_rate,
-                "elim_earliness": elim_earliness,
-                "double_target_frac": double_target_frac,
-                "same_window_double_frac": same_window_double_frac,
-                "same_target_double_frac": same_target_double_frac,
-                "bucket_leakage_frac": bucket_leakage_frac,
-                "bucket_leakage_share": bucket_leakage_share,
-                "cross_step_double_frac": cross_step_double_frac,
-                "massing_share": massing_share,
-                "overkill_share": overkill_share,
-                "joint_insufficient_share": joint_insufficient_share,
-                "mean_fleet_size": mean_fleet_size,
-                "mean_distinct_sizes": mean_distinct_sizes,
-                "mean_legal_ship_actions": mean_legal_ship_actions,
-                "ship_action_alias_frac": ship_action_alias_frac,
-                "ship_action_alias_frac_foreign": ship_action_alias_frac_foreign,
-                "capture_share_foreign": capture_share_foreign,
-                "capture_share_foreign_gap_ge_floor": capture_share_foreign_gap_ge_floor,
-                "capture_share_foreign_capture_legal": capture_share_foreign_capture_legal,
-                "gap_ge_src_share_foreign_dec": gap_ge_src_share_foreign_dec,
-                "gap_ge_src_share_foreign": gap_ge_src_share_foreign,
-                "ships_over_required_foreign": ships_over_required_foreign,
-                "sufficient_share_foreign": sufficient_share_foreign,
-                "overshoot_foreign": overshoot_foreign,
-                "req_ge_floor_share": req_ge_floor_share,
-                "overshoot_foreign_measurable": overshoot_foreign_measurable,
-                "mean_legal_ship_actions_foreign": mean_legal_ship_actions_foreign,
-                "mean_distinct_sizes_foreign": mean_distinct_sizes_foreign,
-                # THE DENOMINATORS, logged because every ratio above is clamp-guarded with
-                # jnp.maximum(..., 1.0). The clamp keeps NaN out of W&B, but it also turns
-                # an empty population into a confident-looking 0.000 instead of an error --
-                # a zero-launch collapse would read as a perfect alias fraction. These make
-                # that visible: a ratio is only meaningful when its population is non-zero
-                # and large enough to matter.
-                "n_size_probe": float(jnp.sum(rollout_metrics["size_probe_count"])),
-                "n_foreign_probe": float(foreign_probe_count),
-                "n_foreign_launches": float(foreign_launches),
-                "n_foreign_suff_measurable": float(jnp.sum(rollout_metrics["foreign_suff_meas"])),
-                "n_foreign_capture_legal": float(foreign_capture_legal_pop),
-                "n_co_arriving_launches": float(co_arriving_launches),
-            }, step=iteration)
+            metrics = {}
+
+            # --- 00_headline: is the policy gaining ground, and is it learning at all ---
+            metrics["00_headline/mean_reward"] = mean_reward
+            metrics["00_headline/planets_held"] = _sum("planets_held") / n_steps
+            metrics["00_headline/production_held"] = _sum("production_held") / n_steps
+            metrics["00_headline/ships_held"] = _sum("ships_held") / n_steps
+            metrics["00_headline/early_win_rate"] = _ratio(eliminations, games_finished)
+            metrics["00_headline/elim_earliness"] = _ratio(_sum("elim_frac_left"), eliminations)
+            metrics["00_headline/mean_fleet_size"] = _ratio(_sum("ships_launched"), launches)
+            metrics["00_headline/explained_variance"] = float(explained_variance)
+            metrics["00_headline/explained_variance_team"] = float(explained_variance_team)
+            # The only outcome metric that is not symmetric by construction.
+            metrics["00_headline/learner_win_rate"] = _ratio(_sum("learner_ahead"), games_finished)
+            metrics["09_league/pool_size"] = float(len(opponent_pool))
+            metrics["09_league/opponent_idx"] = float(opp_idx)
+            metrics["09_league/learner_planets"] = _sum("learner_planets") / n_steps
+            metrics["09_league/opp_planets"] = _sum("opp_planets") / n_steps
+
+            # --- 01_loss: PPO health. approx_kl and clip_frac say whether an update
+            # was destructive; the loss terms alone cannot tell a clipped step from a
+            # tiny one. explained_variance is in the headline because value_loss is
+            # unreadable on its own against raw returns.
+            for k in ("total_loss", "policy_loss", "value_loss", "entropy",
+                      "approx_kl", "clip_frac", "grad_norm"):
+                metrics[f"01_loss/{k}"] = float(mean_info[k])
+
+            # --- 02_reward: the shaping decomposition, in reward units, summing to
+            # mean_reward. Read each term's magnitude against the others, not its sign.
+            for k, v in reward_terms.items():
+                metrics[f"02_reward/{k}"] = v
+            metrics["02_reward/decomp_residual"] = reward_residual
+            # Magnitudes for the two zero-sum terms, whose means are always 0.
+            metrics["02_reward/r_denial_abs"] = _sum("abs_r_denial") / n_slots
+            metrics["02_reward/r_terminal_abs"] = _sum("abs_r_terminal") / n_slots
+            metrics["02_reward/unattributed_share"] = _ratio(_sum("unattributed_reward"), abs_team_reward)
+            metrics["02_reward/abs_team_reward"] = abs_team_reward
+
+            # --- 03_action: what the ship-action head is choosing, and whether its
+            # options are distinguishable. The _foreign series is the headline: an
+            # own-target HALF and ALL both collapse to `src` below the floor, and
+            # own-target transfers are frequent enough to swamp the pooled figure.
+            total_actions = float(jnp.maximum(jnp.sum(ship_action_counts), 1))
+            for i, name in enumerate(("half", "all", "capture", "wait")):
+                metrics[f"03_action/{name}_frac"] = float(ship_action_counts[i]) / total_actions
+            metrics["03_action/capture_share_foreign"] = _ratio(
+                _sum("capture_foreign_capture_legal"), foreign_capture_legal)
+            metrics["03_action/mean_legal_actions_foreign"] = _ratio(_sum("foreign_legal_sum"), foreign_probe)
+            metrics["03_action/mean_distinct_sizes_foreign"] = _ratio(_sum("foreign_distinct_sum"), foreign_probe)
+            metrics["03_action/alias_frac_foreign"] = _ratio(_sum("aliased_foreign_count"), foreign_probe)
+            # The hoarding metric: of the attacks that WOULD have worked, how many
+            # were passed up. wait_frac cannot distinguish this from correctly
+            # waiting on a target nothing could take.
+            foreign_winnable = _sum("foreign_winnable")
+            metrics["03_action/declined_winnable_frac"] = _ratio(
+                _sum("foreign_winnable_declined"), foreign_winnable)
+            metrics["07_n/foreign_winnable"] = foreign_winnable
+
+            # --- 04_coord: co-arrival, split by whether the group's ships were needed.
+            # massing/overkill/insufficient partition the co-arriving launches exactly.
+            metrics["04_coord/same_window_frac"] = _ratio(_sum("same_window_exact"), launches)
+            metrics["04_coord/cross_step_frac"] = _ratio(_sum("cross_step_redundant"), launches)
+            metrics["04_coord/massing_share"] = _ratio(_sum("co_massing"), co_arriving)
+            metrics["04_coord/overkill_share"] = _ratio(_sum("co_overkill"), co_arriving)
+            metrics["04_coord/insufficient_share"] = _ratio(_sum("co_insufficient"), co_arriving)
+            # Co-arriving overkill the ledger cannot see, per co-arrival. ~0.44 is the
+            # chance baseline from fixed-width bucketing, not a null.
+            metrics["04_coord/bucket_leakage_share"] = _ratio(
+                _sum("same_window_exact") - _sum("same_window_bucketed"), _sum("same_window_exact"))
+
+            # --- 05_sizing: are foreign launches big enough, and how much over.
+            # overshoot uses the measurable population only; below MIN_SOURCE_SHIPS the
+            # smallest legal send already exceeds the requirement and the ratio is floor
+            # arithmetic. req_ge_floor_share says how much of the population survives that.
+            metrics["05_sizing/sufficient_share_foreign"] = _ratio(_sum("foreign_sufficient"), foreign_launches)
+            metrics["05_sizing/overshoot_foreign"] = _ratio(
+                _sum("foreign_suff_meas_ships_sum"), _sum("foreign_suff_meas_req_sum"))
+            metrics["05_sizing/req_ge_floor_share"] = _ratio(_sum("foreign_req_ge_floor"), foreign_launches)
+            metrics["05_sizing/gap_ge_src_share"] = _ratio(_sum("foreign_dec_gap_ge_src"), foreign_probe)
+
+            # --- 06_capture: three INDEPENDENT counts. Do NOT form a ratio from them:
+            # the first is an action count over this step's decisions, the others are
+            # outcome counts over planets resolving fleets launched many steps earlier.
+            metrics["06_capture/large_attempted"] = _sum("large_attempted")
+            metrics["06_capture/large_flips_from_neutral"] = _sum("large_flips_neutral")
+            metrics["06_capture/large_flips_from_opponent"] = _sum("large_flips_opponent")
+            metrics["06_capture/neutral_planets_left"] = _sum("neutral_planets") / n_steps
+
+            # --- 07_n: the denominators. Every ratio above returns 0.0 on an empty
+            # population, so a collapse would otherwise read as a confident zero.
+            metrics["07_n/games_finished"] = games_finished
+            metrics["07_n/launches"] = launches
+            metrics["07_n/foreign_launches"] = foreign_launches
+            metrics["07_n/foreign_probe"] = foreign_probe
+            metrics["07_n/foreign_capture_legal"] = foreign_capture_legal
+            metrics["07_n/co_arriving"] = co_arriving
+            metrics["07_n/foreign_suff_measurable"] = _sum("foreign_suff_meas")
+
+            # --- 08_perf ---
+            metrics["08_perf/iteration_time_s"] = elapsed
+            metrics["08_perf/env_steps_per_s"] = (ROLLOUT_STEPS * NUM_ENVS) / max(elapsed, 1e-6)
+
+            wandb.log(metrics, step=iteration)
 
             print(f"iter {iteration:4d}  loss={float(mean_info['total_loss']):.4f}  "
                   f"mean_reward={mean_reward:.4f}  time={elapsed:.2f}s")
+            # Second line so a terminal run is diagnosable without opening W&B: the
+            # policy-movement, outcome and shaping-balance series, in that order.
+            print(f"          kl={float(mean_info['approx_kl']):.5f} "
+                  f"clip={float(mean_info['clip_frac']):.3f} "
+                  f"ent={float(mean_info['entropy']):.3f} "
+                  f"ev={float(explained_variance):+.3f}/{float(explained_variance_team):+.3f} | "
+                  f"win={metrics['00_headline/early_win_rate']:.3f} "
+                  f"lwin={metrics['00_headline/learner_win_rate']:.3f} "
+                  f"lp/op={metrics['09_league/learner_planets']:.1f}/{metrics['09_league/opp_planets']:.1f} "
+                  f"plan={metrics['00_headline/planets_held']:.2f} "
+                  f"wait={metrics['03_action/wait_frac']:.3f} "
+                  f"declined={metrics['03_action/declined_winnable_frac']:.3f} | "
+                  f"|term|={metrics['02_reward/r_terminal_abs']:.4f} "
+                  f"|den|={metrics['02_reward/r_denial_abs']:.4f} "
+                  f"cval={reward_terms['r_capture_value']:+.4f} "
+                  f"ship={reward_terms['r_ship_events']:+.4f} "
+                  f"unattr={metrics['02_reward/unattributed_share']:.3f}")
+
+            if iteration % POOL_ADD_EVERY == 0:
+                opponent_pool.append(jax.device_get(params))
+                if len(opponent_pool) > POOL_SIZE:
+                    opponent_pool.pop(0)
 
             if (iteration + 1) % CHECKPOINT_EVERY == 0 or iteration == NUM_ITERATIONS - 1:
                 save_checkpoint(params, opt_state, iteration)
                 last_saved = iteration
 
-            # Recorded at the END of the body: an iteration only counts as complete
-            # once its params have been rebound and its metrics logged.
+            # Recorded at the end of the body: complete means params rebound and metrics logged.
             last_completed = iteration
 
     except KeyboardInterrupt:
@@ -946,8 +774,7 @@ def train():
         exit_code = 1
         raise
     finally:
-        # Runs on every path, so an online run is always closed out and an
-        # offline run is always finalized and syncable.
+        # Runs on every path, so the run is always closed out and finalized.
         wandb.finish(exit_code=exit_code)
 
     print("Training complete.")

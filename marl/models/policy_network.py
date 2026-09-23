@@ -61,10 +61,10 @@ class ShipActionHead(nn.Module):
 
 
 class PerPlanetCritic(nn.Module):
-    """V_i for each source planet: the value of THAT planet's own future
-    attributed reward stream. Centralized (it sees the whole board via the
-    attended token and the pooled summary) but decomposed, so the team value is
-    the masked sum of the V_i and the per-planet GAE closes.
+    """One value head per source planet. As `critic` it predicts that planet's own
+    attributed reward stream; as `team_critic` each head predicts the TEAM return from
+    its planet's vantage and the player's V is their mean (mappo.team_value).
+    Centralized: it sees the whole board via the attended token and the pooled summary.
 
     This is where attention earns its keep on the critic side: planet i's value
     depends on what its siblings are doing, and the attended half of the token is
@@ -91,9 +91,11 @@ class ActorCritic(nn.Module):
         self.target_head = TargetLogitHead()
         self.ship_head = ShipActionHead()
         self.critic = PerPlanetCritic()
+        # Same architecture, trained on the TEAM return (see mappo.team_value).
+        self.team_critic = PerPlanetCritic()
 
     def __call__(self, candidate_features, candidate_mask, capture_sufficiency,
-                 pooled_summary_for_critic, source_active_mask):
+                 pooled_summary_for_critic, source_active_mask, with_team_value: bool = False):
         raw_embeddings = self.trunk(candidate_features)  # (P, T, H)
 
         # One token per source planet: masked mean-pool over its candidates.
@@ -117,7 +119,11 @@ class ActorCritic(nn.Module):
         # shapes the sibling representation both heads read.
         source_tokens = jnp.concatenate([source_token, context], axis=-1)  # (P, 2H)
         planet_value = self.critic(source_tokens, pooled_summary_for_critic)  # (P,)
-        return target_score, embeddings, planet_value
+        if not with_team_value:
+            # Checkpoints from before the team critic have no params for it.
+            return target_score, embeddings, planet_value
+        team_heads = self.team_critic(source_tokens, pooled_summary_for_critic)  # (P,)
+        return target_score, embeddings, planet_value, team_heads
 
     def ship_action_logits(self, selected_embedding, capture_sufficiency: jnp.ndarray):
         """Raw logits; all legality masking lives in mappo.compute_ship_action_mask."""
@@ -133,7 +139,8 @@ class ActorCritic(nn.Module):
         gather of it at the sampled slot, which is what the ship head reads.
         """
         call_out = self.__call__(candidate_features, candidate_mask, capture_sufficiency,
-                                  pooled_summary_for_critic, source_active_mask)
+                                  pooled_summary_for_critic, source_active_mask,
+                                  with_team_value=True)
         ship_out = self.ship_action_logits(selected_embedding, selected_capture_sufficiency)
         return call_out, ship_out
 

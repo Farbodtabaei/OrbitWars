@@ -1,85 +1,57 @@
-"""
-Single source of truth for every shared constant across the engine, physics,
-features, and training code. Every other module should import from here
-rather than redefining values locally — we hit real cross-file drift bugs
-multiple times before consolidating (MAX_PLANETS, MAX_FLEETS mismatches).
+"""Shared constants for the engine, physics, features and training code.
 
-Anything marked "VERIFY" was inferred from earlier snippets and needs a
-final check against your actual orbit_wars_jax.py / state_builder.py.
+Import from here rather than redefining locally; cross-file drift on MAX_PLANETS
+and MAX_FLEETS caused real bugs before this was consolidated.
 """
 
 # ============================================================
-# Board / physics constants (must match orbit_wars_jax.py exactly)
+# Board / physics (must match orbit_wars_jax.py)
 # ============================================================
 CENTER = 50.0
 BOARD_SIZE = 100.0
 ROTATION_RADIUS_LIMIT = 50.0
 MAX_FLEET_SPEED = 6.0
-MAX_DISTANCE = 141.4  # ~ diagonal of a 100x100 board (sqrt(2)*100)
-
-SUN_RADIUS = 10.0  # VERIFY: physics_masking.py used 10.0, but generate_planets_jax's
-                    # overlap check references SUN_RADIUS without defining it locally —
-                    # confirm this matches orbit_wars_jax.py's actual value exactly.
-
+MAX_DISTANCE = 141.4  # diagonal of a 100x100 board
+SUN_RADIUS = 10.0
+SUN_BUFFER = 0.5  # lead_angle._segment_dist_to_sun clearance
 MIN_SOURCE_SHIPS = 10.0
 
-# How over-covered a non-owned target must already be, by friendly fleets ALREADY
-# IN FLIGHT that land in the same arrival window, before the claim ledger treats it
-# as saturated and removes it from every source's candidate set.
-#
-# Strictly > 1 because an in-flight friendly is not a certainty (it can be
-# intercepted before arrival), so a false "covered" reading makes planets skip live
-# targets — the dangerous direction. Measured coverage ratios at redundant launches
-# are heavily over-covered (p50 1.80, p75 3.26, p90 5.56), so the conservative end
-# already suppresses ~83% of them: 1.2 admits 16.8%, 1.1 admits 7.5%, 1.5 admits
-# 36.0%. Start conservative and watch mean_reward.
+# How over-covered a non-owned target must be, by friendly fleets already in flight
+# landing in the same window, before the claim ledger drops it from every candidate
+# set. Strictly > 1: an in-flight friendly can still be intercepted, and a false
+# "covered" reading makes planets skip live targets, which is the dangerous direction.
 COVERED_MARGIN = 1.2
-PLANET_CLEARANCE = 2.0  # VERIFY: used in generate_planets_jax overlap checks, value
-                         # inferred/placeholder — confirm against your real constant.
-
-SUN_BUFFER = 0.5  # VERIFY: used in compute_lead_angle.py's _segment_dist_to_sun
 
 # ============================================================
-# Fixed shapes (padding sizes) — MUST match orbit_wars_jax.py / state_builder.py
+# Fixed shapes (padding sizes)
 # ============================================================
-MAX_PLANETS = 40      # confirmed fixed by competition rules; verified across all files
-MAX_FLEETS = 500       # corrected after Test 3 crash revealed 200 was wrong
-MAX_COMETS = 4          # concurrent active comet slots (state.comet_active length)
+MAX_PLANETS = 40
+MAX_FLEETS = 500
+MAX_COMETS = 4
 MAX_COMET_PATH_LENGTH = 33
-MAX_EPISODE_COMET_SPAWNS = 5  # scheduled spawn events precomputed at reset (steps 51..451)
+MAX_EPISODE_COMET_SPAWNS = 5
 MAX_ACTIONS_PER_PLAYER = 30
-
-MAX_AGENTS = 4          # game is always 2 or 4 players, never other counts
+MAX_AGENTS = 4
 MAX_PRODUCTION = 5
-MAX_STEPS = 500          # episodeSteps
-
-# Planet generation rejection-sampling group counts — VERIFY these against your
-# real orbit_wars_jax.py; only used if/when you adopt the scan-based
-# generate_planets_jax rewrite from earlier in this conversation.
-MIN_PLANET_GROUPS = 4    # PLACEHOLDER — confirm real value
-MAX_PLANET_GROUPS = 10   # PLACEHOLDER — confirm real value
-MIN_STATIC_GROUPS = 2    # PLACEHOLDER — confirm real value
+MAX_STEPS = 500
 
 # ============================================================
 # Fleet-arrival / obstruction prediction (physics_masking_jax.py)
 # ============================================================
-HORIZON_STEPS = 101   # prediction horizon for _fleet_arrivals_jax_core; changing this
-                        # requires the comet-window padding in _prepare_obstacles_from_state
-                        # to be updated in lockstep (see physics/forecast.py notes)
-COMET_PROXIMITY_THRESH = 5.0  # used by _comet_risk_on_path's distance-to-risk falloff
+# Changing this requires updating the comet-window padding in lockstep.
+HORIZON_STEPS = 101
+COMET_PROXIMITY_THRESH = 5.0
 
 # ============================================================
 # Lead-angle geometry (physics/lead_angle.py)
 # ============================================================
-CANDIDATE_HORIZON = 60  # how many future steps to search for a valid arrival window
-                          # when computing a lead angle toward a moving target
+CANDIDATE_HORIZON = 60  # future steps searched for a valid arrival window
 
 # ============================================================
 # Discounted forecast rollout (physics/forecast.py)
 # ============================================================
 FORECAST_STEPS = 10
-FORECAST_GAMMA = 0.93   # discount factor per forecast step; ~7-27% weight remaining
-                          # by step 25 depending on exact value — tune during training
+FORECAST_GAMMA = 0.93
 
 # ============================================================
 # Vision-restricted action space (features/vision.py)
@@ -87,19 +59,13 @@ FORECAST_GAMMA = 0.93   # discount factor per forecast step; ~7-27% weight remai
 VISION_RADIUS = 40
 MAX_VISIBLE_TARGETS = 10
 
+
 # ============================================================
 # Feature tensor shape (features/pairwise_features.py)
 # ============================================================
 NUM_OWNERSHIP_FEATURES = MAX_AGENTS + 1  # [self, opp1, opp2, opp3, neutral]
-
-# Scalar feature count: the original 26 channels, MINUS matrix_dist_rank_norm
-# (flagged as a near-redundant candidate vs matrix_dist_norm/matrix_travel_time_norm,
-# not yet removed — keep at 26 until you actually decide to drop it) PLUS new
-# forecast-derived channels (forecast_instability, forecast_fleet_loss_risk,
-# forecast_future_ownership uses the ownership-onehot pattern separately).
-# UPDATE THIS as you finalize which forecast channels get added — treat as the
-# current running total, verify it matches pairwise_features.py's actual stack.
-NUM_SCALAR_FEATURES = 30  # 26 original + 2 forecast (instability, loss_risk) + 2 static/orbiting flags (source, target)
+# 26 original + 2 forecast (instability, loss_risk) + 2 static/orbiting flags.
+NUM_SCALAR_FEATURES = 30
 NUM_FEATURES = NUM_SCALAR_FEATURES + NUM_OWNERSHIP_FEATURES
 
 # ============================================================
@@ -114,22 +80,49 @@ NUM_SHIP_ACTIONS = 4
 # ============================================================
 # Reward shaping (training/reward.py)
 # ============================================================
+# Ship value is scaled by SHIP_VALUE_COEF / SHIP_VALUE_NORM = 0.01 per ship.
 SHIP_VALUE_COEF = 0.5
-SHIP_VALUE_NORM = 50.0        # normalizes ship-count deltas to a reasonable RL reward scale
-PLANET_COUNT_COEF = 0.65 # was 0.5
-PRODUCTION_COEF = 0.85 # was 0.2 -- production growth is the compounding quantity, so
-                      # weight it closer to planet count; watch r_production against
-                      # r_planet_count in W&B, since a planet capture moves BOTH.
+SHIP_VALUE_NORM = 50.0
+PLANET_COUNT_COEF = 0.65
+PRODUCTION_COEF = 0.85
+DENIAL_COEF = 0.3  # paid BOTH ways: taking from a rival, and losing to one
 
-STEP_PENALTY = 0.003           # small constant per-step cost, encourages decisive play
-DENIAL_COEF = 0.3 # was 0.5
-REINFORCEMENT_BONUS_COEF = 0.0 # was 0.3 
-REINFORCEMENT_WASTE_PENALTY_COEF = 0.0 # was 0.5
-CAPTURE_VALUE_COEF = 0.01
+# Territory RENT: paid every step on production currently held, not just on the
+# step it changes hands. Every other term is an event-delta, so in mirror self-play
+# a capture and the mirror's recapture cancel and attacking is worth ~0 in the long
+# run -- which is exactly what the critic learned (ev 0.886) before the policy went
+# to 95% WAIT. Rent makes a planet worth the steps you hold it for, so taking one at
+# step 50 pays 9x taking it at step 450. That is what "conquer quickly" has to mean
+# in the reward. A 3-production planet held 300 steps is worth 0.005*3*300 = 4.5,
+# comparable to the one-time capture bundle, so it roughly doubles a capture's value
+# and makes the value time-dependent.
+PRODUCTION_RATE_COEF = 0.005
+
+# Per step, shared equally across the planets a player owns. At 0.003 this was
+# -1.5 over a 500-step episode against a 30-point terminal pot -- no cost to
+# stalling at all, and the policy duly stalled. At 0.02 it is -10, a third of the
+# pot, so dragging a game to the step limit is a real loss and finishing early is
+# worth something. Symmetric across players, so it biases toward ENDING the game
+# (only elimination ends it early), not toward either side winning.
+STEP_PENALTY = 0.02
+
+# Size premium on a capture, against (garrison + 10 * production). Must stay ABOVE
+# SHIP_VALUE_COEF / SHIP_VALUE_NORM (0.01), where it exactly cancels the combat ship
+# loss and every capture is worth the same regardless of garrison. At 0.02 the net
+# premium is +0.01 per garrison ship, so a 120-ship planet pays ~2x a 5-ship one.
+CAPTURE_VALUE_COEF = 0.02
 LARGE_TARGET_SHIP_THRESHOLD = 30.0
 
 TERMINAL_ELIMINATION_WIN_REWARD = 45.0  # last opponent planet taken
-TERMINAL_TIMEOUT_WIN_REWARD = 5.0       # leading at max steps, enemy still alive
-TERMINAL_LOSS_REWARD = -10.0
-TERMINAL_TIE_REWARD = 0.0
-EARLY_WIN_COEF = 50.0  # added on elimination: 15 * (steps_left / episode_steps)
+EARLY_WIN_COEF = 50.0  # added on elimination, scaled by steps_left / episode_steps
+
+# Timeout pot, scaled by a zero-sum ship-share margin in [-1, 1]. GAME_INFO's own
+# rule is "most ships on planets + in fleets wins", so this IS the objective; the
+# old flat +5/-10/0 paid the same for winning by one ship as by the whole board,
+# which left ~85% of episodes with no gradient toward actually ending ahead.
+TERMINAL_TIMEOUT_MARGIN_POT = 30.0
+
+# Share of the timeout margin measured on production rather than ships. Ships are
+# the game's literal tiebreak but are hoardable; production is not. See
+# reward._dominance_margin.
+TIMEOUT_PRODUCTION_WEIGHT = 0.6
