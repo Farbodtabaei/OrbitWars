@@ -27,8 +27,6 @@ cpu = ["jax[cpu]>=0.4.35"]
 # Only for a machine that does NOT already have a CUDA-wired jax. Do NOT use
 # this on Colab; check jax.devices() first.
 cuda = ["jax[cuda12]>=0.4.35"]
-# tests/plot_training_log.py only.
-dev = ["matplotlib>=3.8"]
 
 [project.scripts]
 orbitwars-train = "training.train:train"

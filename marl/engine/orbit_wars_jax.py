@@ -682,7 +682,7 @@ def spawn_comet(state: GameState, rng_key: jax.random.PRNGKey) -> GameState:
     ], axis=1) # Shape: (4, 7)
 
     def update_state_fn(s):
-        # Batch rewrite your target slots instantly
+        # Batch-write the target slots
         planets = s.planets.at[target_slots].set(new_planets_block)
         planet_mask = s.planet_mask.at[target_slots].set(True)
 

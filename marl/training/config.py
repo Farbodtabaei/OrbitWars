@@ -116,7 +116,7 @@ LARGE_TARGET_SHIP_THRESHOLD = 30.0
 TERMINAL_ELIMINATION_WIN_REWARD = 45.0  # last opponent planet taken
 EARLY_WIN_COEF = 50.0  # added on elimination, scaled by steps_left / episode_steps
 
-# Timeout pot, scaled by a zero-sum ship-share margin in [-1, 1]. GAME_INFO's own
+# Timeout pot, scaled by a zero-sum ship-share margin in [-1, 1]. The game's own
 # rule is "most ships on planets + in fleets wins", so this IS the objective; the
 # old flat +5/-10/0 paid the same for winning by one ship as by the whole board,
 # which left ~85% of episodes with no gradient toward actually ending ahead.

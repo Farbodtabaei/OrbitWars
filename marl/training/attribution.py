@@ -4,8 +4,7 @@ The engine discards the fleet/planet collision matrix, and it deliberately does
 not know about rewards. So this module re-composes the engine's OWN primitives in
 the engine's order to recover the arrival matrix, exactly as physics/forecast.py
 already does for its forecast rollout. No physics is reimplemented here — only
-the call order — and test_step_equivalence in tests/attribution_test.py asserts
-the recomposed step is bit-identical to step_game so the order cannot drift.
+the call order, which must stay identical to step_game's.
 """
 import jax
 import jax.numpy as jnp

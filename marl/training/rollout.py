@@ -51,7 +51,7 @@ from features.pairwise_features import compute_pairwise_features
 from features.vision import select_visible_targets_all_sources, gather_visible_features
 from models.policy_network import build_pooled_summary, mask_target_score
 
-from models.main import agent as heuristic_agent
+from models.heuristic_agent import agent as heuristic_agent
 
 
 def act_for_all_players_vs_heuristic(model, params, state, num_agents, rng,

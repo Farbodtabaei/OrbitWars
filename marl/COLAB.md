@@ -168,7 +168,7 @@ assigning to them before the call works, unlike `CHECKPOINT_DIR`.
 | | |
 |---|---|
 | filename | `checkpoint_000024.pkl`, `checkpoint_000049.pkl`, ... (zero-padded iteration) |
-| size | **3.1 MB** each — 262k params plus two Adam moments |
+| size | about **3.2 MB** each — 271k params plus two Adam moments |
 | cadence | every `CHECKPOINT_EVERY = 25` iterations, and always on the final one |
 | retention | `KEEP_LAST_N_CHECKPOINTS = 5`, oldest pruned → ~16 MB steady state |
 
@@ -210,16 +210,13 @@ The rollout buffer is dominated by one tensor, `candidate_features`:
 
 ```
 NUM_ENVS x ROLLOUT_STEPS x MAX_AGENTS x MAX_PLANETS x MAX_VISIBLE_TARGETS x NUM_FEATURES x 4B
-    64   x      128       x     4      x     40     x         10          x      33      x 4
-  = 1.73 GB
+    64   x      128       x     4      x     40     x         10          x      35      x 4
+  = 1.84 GB
 ```
 
 held live while PPO also holds its backward activations. If you OOM on a 15 GB T4, halve
 `NUM_ENVS` in `training/train.py` (64 → 32) — it is linear in that buffer and the cheapest
-lever. Do not raise `NUM_MINIBATCHES` above 128 expecting a memory win; it is already set to
-128 specifically so the critic graph fits without XLA rematerialization, which had tripled
-iteration time. The per-planet critic that replaced the counterfactual Q-head is ~10x
-smaller, so 128 is now likely more than needed; measure before lowering it.
+lever.
 
 Hyperparameters are plain module constants, so edit them in the file (or `sed` them in a cell)
 — unlike `CHECKPOINT_DIR` they are read at use time, so patching `train.NUM_ENVS` from a
@@ -227,26 +224,12 @@ notebook *does* work if you import and call `train.train()` rather than shelling
 
 ---
 
-## 6. Sanity check before committing GPU hours
+## 6. Evaluating a trained checkpoint
+
+Play one self-play match and write a replay next to the checkpoints:
 
 ```python
-!python tests/fixes_smoke_test.py    # 84 assertions, ~1 min on CPU
-```
-
-If that is green the action space, mask replay, and per-planet credit are intact. Running it on
-Colab is also a cheap end-to-end check that the install resolved.
-
----
-
-## 7. Evaluating a trained checkpoint
-
-`run_jax_game.py` has a hardcoded Windows path at the top (`CHECKPOINT_PATH = r"F:\...")`.
-Pass the Drive path explicitly instead:
-
-```python
-from training.train import load_checkpoint
-params, _, it = load_checkpoint(RUN_DIR + '/checkpoints/checkpoint_000199.pkl')
-print('loaded iteration', it)
+!python scripts/play_match.py --checkpoint "$RUN_DIR/checkpoints/checkpoint_000199.pkl" --replay "$RUN_DIR/replays/match.json"
 ```
 
 Checkpoints are **not** portable across architecture changes — the attention, credit, and

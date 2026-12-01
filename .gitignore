@@ -1,59 +1,37 @@
-kaggle-environments/kaggle_environments/envs/orbit_wars/demonstrations.pkl
-
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-
-# Virtual environments
+*.egg-info/
+build/
+dist/
 venv/
-
-# Weights and model files
-weights/
-*.pth
-*.pkl
-*.ckpt
-checkpoints*/
-
-immitation-training/dataset_cache.pt
-
+.venv/
 
 # Training outputs
+checkpoints*/
+wandb/
+weights/
 replays/
 logs/
-*.html
+*.pkl
+*.ckpt
+*.log
 
-# Local archive (kept locally, not pushed)
+# Secrets
+*.env
+.env
+
+# LaTeX build products
+marl/paper/*.aux
+marl/paper/*.bbl
+marl/paper/*.blg
+marl/paper/*.out
+marl/paper/*.pdf
+
+# Local-only
 archive/
-
-# IDE
+.claude/
 .vscode/
 .idea/
-*.swp
-*.swo
-.claude/
-
-# OS
 .DS_Store
 Thumbs.db
-
-# Temporary files
-*.log
-*.tmp
-tmp/
-temp/
-
-# wandb
-wandb/
-wandb.env
-
-# Un-ignore the embedded kaggle-environments package: broad rules above (*.html,
-# replays/, .claude/) otherwise drop real vendored package files (skills, visualizer,
-# test fixtures) that must ship with the embedded environment. Negate them back in.
-!kaggle-environments/**/*.html
-!kaggle-environments/**/replays/
-!kaggle-environments/**/replays/**
-!kaggle-environments/.claude/
-!kaggle-environments/.claude/**

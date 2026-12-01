@@ -359,7 +359,7 @@ def compute_per_planet_reward_terms(prev_state, new_state, player_id, num_agents
       terms — dict of (MAX_PLANETS,) arrays, same keys as compute_reward_terms
       shared_remainder — scalar holding reward that had no attributable planet
 
-    Closure invariant (checked in tests/per_planet_reward_test.py): for every key,
+    Closure invariant: for every key,
     summing over planets and adding shared_remainder reproduces compute_reward_terms
     exactly.
     """

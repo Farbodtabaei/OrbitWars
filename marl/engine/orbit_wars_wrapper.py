@@ -10,7 +10,6 @@ import jax.numpy as jnp
 from typing import Dict, Tuple, Any
 from functools import partial
 
-# 1. ADDED: extract_observation to the imports
 from engine.orbit_wars_jax import (
     GameState, 
     init_game_state_jax,
