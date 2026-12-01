@@ -55,8 +55,9 @@ setting --- pinning the policy near uniform no matter how accurate the
 advantages become; (ii) \emph{action aliasing}, in which semantically distinct
 discrete actions map onto identical environment consequences, so that entropy
 regularisation allocates probability by alias multiplicity rather than by value
-and the COMA counterfactual baseline averages over consequence-identical
-actions, collapsing the advantage toward zero; and (iii) \emph{counterfactual
+and a counterfactual baseline has nothing to distinguish among
+consequence-identical actions, so that multiplicity prior is the only gradient
+the head receives in exactly those states; and (iii) \emph{counterfactual
 residual amplification}, in which the COMA advantage --- a difference between
 two outputs of one $Q$ head that regresses a long-horizon team return --- is
 dominated by that head's approximation error, which per-batch advantage
@@ -65,14 +66,19 @@ full-magnitude noise.
 
 None of the three is visible in reward, loss, or entropy curves. Each required
 a purpose-built diagnostic to detect and a structural, not algorithmic, repair.
-We contribute those diagnostics, the repairs, and a credit architecture ---
-team-level temporal credit factorised against within-timestep spatial credit
---- that remains well-defined when the agent population is \emph{transient},
-i.e.\ when agents are created and destroyed by the environment mid-episode.
-We measure the action-aliasing rate falling from $0.765$ to $0.000$ on
-attacking decisions while the number of \emph{consequence-distinct} options
-rises, and we prove the de-aliasing rule correct by exhaustive enumeration of
-its input domain rather than by aggregate rollout statistics.
+We contribute those diagnostics and repairs, and we report what the repaired
+system then needed. The counterfactual critic was replaced by \emph{engine-level
+reward attribution}: each agent owns a reward stream, a value estimate and an
+advantage trace that ends when the agent is destroyed, a construction that stays
+well-defined when the agent population is \emph{transient}, i.e.\ when agents
+are created and destroyed by the environment mid-episode. Attributed per-agent
+credit alone proved biased on the attack-or-wait decision, and team credit alone
+too diluted to train the sizing head; their standardised sum beat attributed
+credit alone in $77$--$89\%$ of head-to-head games. We measure the
+action-aliasing rate falling from $0.765$ to $0.000$ on attacking decisions
+while the number of \emph{consequence-distinct} options rises, and we prove the
+de-aliasing rule correct by exhaustive enumeration of its input domain rather
+than by aggregate rollout statistics.
 \end{abstract}
 
 \begin{CCSXML}
@@ -135,18 +141,20 @@ found only by building an instrument specifically able to see it.
   \textbf{counterfactual residual amplification} (\S\ref{sec:amplification}).
   For each we give the mechanism, an analytic characterisation of the harm, and
   a structural repair.
-\item We show that action aliasing degrades entropy regularisation and
-  counterfactual credit \emph{in different directions}: entropy
-  regularisation is actively biased by alias multiplicity, while the COMA
-  advantage is attenuated toward zero. This makes aliasing worse than merely
-  wasted head capacity (\S\ref{sec:aliasing}).
-\item We propose \textbf{temporal--spatial credit factorisation}: team-level
-  temporal credit (a scalar centralised critic with GAE on the team return)
-  composed with within-timestep per-agent spatial credit (COMA). We show this
-  is what makes counterfactual credit well-defined for a \textbf{transient
-  agent population}, where the set of agents changes between consecutive
-  timesteps and bootstrapping a per-agent $Q$ across a step boundary is
-  ill-posed (\S\ref{sec:factorization}).
+\item We show how action aliasing interacts with entropy regularisation and
+  counterfactual credit. The entropy bonus imposes a prior proportional to alias
+  multiplicity, a redundancy effect known from single-agent RL
+  \cite{baram2021redundancy}; in a fully aliased state a correct counterfactual
+  advantage is zero, so that prior is the \emph{only} gradient the sizing head
+  receives, in exactly the states where coordination is decided
+  (\S\ref{sec:aliasing}).
+\item We describe a credit architecture for a \textbf{transient agent
+  population}, where the set of agents changes between consecutive timesteps.
+  Engine-level attribution gives each agent its own reward stream, critic head
+  and GAE trace that terminates when the agent changes hands; a team-level
+  advantage is added to it. We report why each half failed alone and a
+  head-to-head comparison of the hybrid against attributed credit alone
+  (\S\ref{sec:factorization}, \S\ref{sec:hybridresults}).
 \item We contribute a \textbf{de-aliasing rule} --- an action is legal only if
   its realised consequence differs from that of every already-legal action ---
   and verify it by \textbf{exhaustive enumeration over its input domain}
@@ -197,9 +205,11 @@ substantially \cite{kanervisto2020actionspace}. Both literatures are concerned
 with actions that are \emph{unavailable} or \emph{differently
 parameterised}. Action aliasing is a distinct pathology: the actions are all
 available, all distinct in the policy's output layer, and identical in their
-effect on the environment. To our knowledge the interaction between aliasing
-and a counterfactual baseline --- which is where aliasing does its worst damage
-in a multi-agent system --- has not been described.
+effect on the environment. Redundant actions, and the way they distort
+entropy-driven exploration, have been analysed for single-agent RL
+\cite{baram2021redundancy}. What we add is the multi-agent consequence: to our
+knowledge the interaction between aliasing and a counterfactual baseline has not
+been described.
 
 \paragraph{Entropy regularisation.}
 Entropy bonuses are near-universal in on-policy deep RL
@@ -207,7 +217,8 @@ Entropy bonuses are near-universal in on-policy deep RL
 RL \cite{haarnoja2018sac}. The standard justification assumes actions are
 distinguishable; \S\ref{sec:aliasing} shows what the bonus does when they are
 not, which is to impose a prior over \emph{consequences} proportional to alias
-multiplicity.
+multiplicity, as \cite{baram2021redundancy} observe for redundant actions in
+general.
 
 \paragraph{Parameter sharing and agent populations.}
 Parameter sharing across homogeneous agents is standard
@@ -219,9 +230,8 @@ padded and masked. Our setting is different in kind: agents are
 neither the count nor the identity of agents is stable. Open ad hoc teamwork
 \cite{rahman2021openadhoc} studies varying teammate populations from a single
 agent's perspective; we need the complementary thing, a credit architecture for
-a controller whose own agent set is transient. \S\ref{sec:factorization} argues
-this is best handled by refusing to let per-agent credit cross a timestep
-boundary at all.
+a controller whose own agent set is transient. \S\ref{sec:factorization}
+handles this by ending an agent's credit trace when the agent itself ends.
 
 \paragraph{Real-time strategy domains.}
 Large RTS systems \cite{vinyals2019alphastar,berner2019dota} demonstrate that
@@ -268,7 +278,7 @@ planet is an independent agent: it observes its own vision-restricted
 candidate set and emits its own action. Formally we have a Dec-POMDP
 \cite{oliehoek2016concise} per player, with a shared team reward, and we exploit
 homogeneity via parameter sharing across the $40$ planet slots. Each agent's
-observation is a set of $10$ candidate rows of $33$ features describing the
+observation is a set of $10$ candidate rows of $35$ features describing the
 (source, target) pair; the policy factorises autoregressively as
 \begin{equation}
 \pi(\tau, u \mid o) = \pi_{\text{tgt}}(\tau \mid o)\;
@@ -306,7 +316,10 @@ timesteps $t$ and $t+1$ the agent set can change in both directions, and agent
 ``identity'' across that boundary is not meaningful: planet slot $i$ at $t+1$
 may be a planet the player did not control at $t$.
 
-This breaks the usual per-agent temporal-difference machinery. A per-agent
+This breaks per-agent temporal-difference machinery. (A joint critic
+$Q(s, \mathbf{a})$, as in COMA, is not indexed by agents and bootstraps without
+difficulty; the problem arises as soon as a value or utility is kept \emph{per
+agent}.) A per-agent
 $Q_i(s_t, a_t)$ bootstrapped from $\max_{a} Q_i(s_{t+1}, a)$ presumes agent $i$
 exists at $t+1$ and is the same decision-maker; here it may not exist, or may
 be a different planet. Padding-and-masking, the SMAC convention, does not fix
@@ -381,8 +394,9 @@ a $\tanh$, a sigmoid, a softmax expectation, or a clamped score.
 Fix an observation $o$ and let $L(o) \subseteq A$ be the legal action set.
 Actions $a, a' \in L(o)$ are \emph{aliased} if they induce identical
 environment transitions and rewards. Aliasing partitions $L(o)$ into
-consequence classes $C_1, \dots, C_k$ with $k \le |L(o)|$; write
-$\alpha(o) = 1 - k/|L(o)|$ for the \emph{alias fraction}.
+consequence classes $C_1, \dots, C_k$ with $k \le |L(o)|$. A decision is
+\emph{aliased} if $k < |L(o)|$, and the \emph{alias fraction} $\alpha$ is the
+fraction of decisions that are aliased.
 \end{definition}
 
 In our system aliasing arose from a plausible engineering choice. A minimum
@@ -428,7 +442,7 @@ in the entropy curve --- entropy is exactly as high as the regulariser wants it
 to be --- and invisible in the action-frequency curves unless one already knows
 to group them by consequence.
 
-\subsubsection{Aliasing attenuates the counterfactual advantage}
+\subsubsection{Aliasing leaves the counterfactual advantage nothing to say}
 
 The COMA advantage for agent $i$ is
 \begin{equation}
@@ -450,9 +464,10 @@ achievable variance of $A_i^{\text{coma}}$ is the between-class variance of
 $q$, which is non-increasing as classes merge.
 \end{proposition}
 
-The consequences are worth stating plainly. Aliasing does not make the
-counterfactual advantage \emph{wrong}; it makes it \emph{small}, and it does so
-for a reason a practitioner will not find by inspecting the critic. A
+The consequences are worth stating plainly. With an exact critic, aliasing does
+not make the counterfactual advantage \emph{wrong}: it is the advantage of the
+de-aliased problem. The damage is in what is left over, and a practitioner will
+not find it by inspecting the critic. A
 sizing decision with all options aliased receives exactly zero counterfactual
 credit --- correctly, since the choice is genuinely irrelevant --- but the
 policy is nonetheless being asked to output a distribution over those options,
@@ -478,7 +493,9 @@ sizing if the coordinated size is not in the action space.
 
 The third degeneracy is internal to COMA and, we believe, is the most broadly
 relevant of the three, because it does not depend on any defect in the
-surrounding system.
+surrounding system. It was found in the revision of our system that used a COMA
+head. The current system does not (\S\ref{sec:factorization}), so this
+subsection is a post-mortem, and its repair was an intermediate step.
 
 Equation~\eqref{eq:coma} is a difference of two evaluations of \emph{the same}
 learned head. Write the learned head as $Q_\theta = Q^\star + \varepsilon$,
@@ -533,7 +550,10 @@ player's agents. The ordering is not cosmetic. Standardising after mixing, or
 mixing raw values, lets whichever term has the larger raw scale dominate and
 makes $\lambda$ meaningless; standardising first makes $\lambda$ a genuine
 mixing ratio. The team term is what tells every agent of a player that reward
-exists; the COMA term redistributes it across agents.
+exists; the COMA term redistributes it across agents. This blend is the
+configuration behind the single run of \S\ref{sec:coma-run}. It was later
+replaced by the attributed credit of \S\ref{sec:factorization}, which removes
+the learned difference altogether.
 
 \paragraph{Detection.} Log
 $\operatorname{std}(A^{\text{coma}})$ over active agents alongside the $Q$
@@ -548,58 +568,80 @@ mechanistic plus the measured magnitude of $\mathcal{L}_Q$, not a measured SNR.}
 \section{Method}
 % ===================================================================
 
-\subsection{Temporal--spatial credit factorisation}
+\subsection{Credit for a transient population}
 \label{sec:factorization}
 
 Recall from \S\ref{sec:transient} that our agent population is transient, so a
-per-agent $Q$ bootstrapped across a step boundary is ill-posed. Our
-architecture avoids the issue by \textbf{factorising credit along two axes and
-assigning each axis to a different estimator}:
+per-agent quantity bootstrapped across a step boundary is ill-posed unless
+something says what happens when the agent ceases to exist. The system went
+through two designs.
 
+\paragraph{First design: team-level time, within-step counterfactual.}
+A single centralised critic with GAE \cite{schulman2016gae} on the scalar team
+reward supplied temporal credit, and a COMA head supplied per-agent
+differentiation from tensors stored at one timestep, so that no per-agent
+expectation crossed a step boundary. This is the blend of \eqref{eq:blend}. It
+is well-defined under a transient population, but its per-agent term is a
+difference of two outputs of a learned head (\S\ref{sec:amplification}) and
+carries no reward of its own.
+
+\paragraph{Current design: attributed reward streams.}
+We removed the learned difference and attribute the \emph{reward itself}. The
+engine discards the fleet--planet collision matrix once combat is resolved. We
+re-compose the engine's own step from its primitives, in the engine's order, so
+that the same step also returns which fleet reached which planet. From that
+arrival matrix each capture is credited to the source planets whose ships
+delivered it, in proportion to ships delivered. Every reward term is then
+decomposed per planet:
 \begin{itemize}
-\item \textbf{Temporal credit is team-level.} A single centralised critic
-  $V(s)$ over a pooled summary of the player's whole board, with GAE
-  \cite{schulman2016gae} on the scalar team reward, produces the team return
-  $G_t$ and the temporal advantage. Every quantity here is a property of the
-  \emph{state and time}, never of an agent, so transient agent identity never
-  enters.
-\item \textbf{Spatial credit is within-timestep.} COMA supplies the per-agent
-  differentiation, computed entirely from tensors stored at a single timestep
-  $t$: each agent's counterfactual baseline marginalises its own target choice
-  against the other agents' \emph{actually chosen} actions at that same $t$.
-  No expectation crosses a step boundary.
+\item gains from a capture (planet count, production, captured garrison, denial
+  of a rival, the size premium) go to the delivering sources by those fractions;
+\item losses go in full to the planet that fell;
+\item a fleet's ships stay booked to the planet that launched it, so a launch is
+  reward-neutral per planet exactly as it is for the team;
+\item the per-step clock cost is split equally over owned planets;
+\item an elimination win goes to the sources of the final capture, an
+  elimination loss to the planets that fell on that step, and the timeout pot is
+  split equally.
 \end{itemize}
+Reward with no eligible source is kept in a shared remainder, so the per-planet
+terms plus the remainder sum to the team reward term by term. Only sources the
+player still owns may hold credit, so reward always lands on an agent with a
+live trace.
 
-This is the design decision we would most want a reader to take away, because
-the natural alternative is a trap. Bootstrapping the per-agent $Q$ from the
-next step's agents --- the obvious way to give COMA temporal reach --- is
-exactly where transient identity breaks: the target of the bootstrap is
-indexed by agents that may not have existed one step earlier. Restricting the
-counterfactual to a single timestep costs the per-agent estimator its temporal
-horizon, and recovers it from the team critic, which is well-defined at
-arbitrary horizon precisely because it is not indexed by agents.
+Each planet then has its own critic head $V_i$ and its own GAE trace over its
+own reward stream. \textbf{The trace terminates when the planet changes hands},
+exactly as an episode's does at a terminal state: the reward booked for losing
+the planet is that trace's last reward, with no bootstrap beyond it. This is the
+answer to the transient population. A newly captured planet starts a trace with
+no history, and needs none; a lost planet's value is never estimated from a
+future it does not have.
 
-Concretely, the counterfactual operates on the \emph{target-choice} dimension.
-For each active agent $i$ we compute $Q_i \in \mathbb{R}^{10}$ over its
-candidate target slots and take
+\paragraph{Why attributed credit alone was not enough.}
+Attribution is exact for events and lossy for outcomes. A planet's loss is
+charged to it in full, while the game outcome reaches only the planets of the
+final blow, or is split $1/N$ at a timeout. Measured against the team's own
+return over roughly $2{,}000$ games, the per-planet advantage was off by about
+one reward unit at the attack-or-wait margin, five to ten times the size of its
+own signal: waiting looked safer than it was. The opposite extreme fails
+differently. Pure team credit removes the bias, but one advantage shared by
+roughly fifteen planets never trained the sizing head, whose entropy stayed at
+$0.94$--$0.97$ of uniform after $400$ iterations.
+
+\paragraph{Hybrid.}
+The policy therefore trains on
 \begin{equation}
-A_i^{\text{coma}} \;=\; Q_i[\tau_i] - \sum_{c=1}^{10} \pi_{\text{tgt}}(c \mid o_i)\, Q_i[c],
-\label{eq:ourcoma}
+A_i \;=\; \widehat{A_i^{\text{planet}}} \;+\; W_{\text{team}}\,
+          \widehat{A^{\text{team}}}, \qquad W_{\text{team}} = 1,
+\label{eq:hybrid}
 \end{equation}
-zeroed on inactive agents. Emitting $Q$ for all of agent $i$'s slots in one
-forward pass makes the baseline a single dot product rather than $10$ critic
-evaluations. The sizing action shares the agent's advantage rather than getting
-its own counterfactual; \S\ref{sec:limitations} discusses this choice.
-Both $V$ and the COMA $Q$ head regress the same \emph{raw} team return $G_t$,
-with no return normalisation, so that all advantage and value scales stay
-mutually coherent.
-
-The $Q$ head is conditioned on a \textbf{leave-one-out encoding of the other
-agents' chosen actions}, computed in $O(P)$ rather than $O(P^2)$ at fixed
-shape: with $e_j$ the encoding of agent $j$'s chosen (target, size) pair, zeroed
-for inactive agents, agent $i$ receives $\sum_j e_j - e_i$. This is what makes
-the baseline \emph{counterfactual with respect to teammates} rather than merely
-per-agent.
+where each term is standardised over active-agent entries before mixing, for
+the reason given under \eqref{eq:blend}. $A^{\text{team}}$ comes from a second
+critic of the same architecture trained on the team return: each of its heads
+predicts the team value from one planet's vantage, the player's value is their
+\emph{mean} over owned planets (a mean, so the value gradient does not grow with
+planet count), and its GAE trace ends only at the episode boundary.
+\S\ref{sec:hybridresults} reports the comparison.
 
 \subsection{Actor-side coordination by self-attention}
 
@@ -782,7 +824,7 @@ the transition and replay them verbatim}. Anything else makes the PPO
 importance ratio approximate rather than exact, and the failure is silent: the
 ratio drifts, the clipping fraction changes, and the run merely trains slightly
 worse. We adopt as an invariant that \emph{every} added computation --- the
-attention context, the COMA $Q$ --- must be a deterministic function of stored
+attention context, the critics --- must be a deterministic function of stored
 transition tensors and parameters, so that recompute-time log-probabilities
 equal act-time log-probabilities exactly. For attention this is a real
 constraint: the context depends on which siblings were active, so the
@@ -872,19 +914,32 @@ separately, and check that they are the same population.}
 
 \draftnote{This section is the submission's weak point and we state its status
 plainly. The mechanism results (Table~\ref{tab:dealias}, \S\ref{sec:enumeration})
-are complete and are the paper's core. The learning-performance results are
-one run of one configuration; the ablation and baseline tables are specified
-but not yet run. Do not submit until the \needsrun{} cells are filled.}
+are complete and are the paper's core. The learning results are single runs: one
+of the earlier COMA-blend configuration (\S\ref{sec:coma-run}) and one per arm of
+the hybrid comparison (\S\ref{sec:hybridresults}). The ablation and baseline
+tables are specified but not yet run. Do not submit until the \needsrun{} cells
+are filled.}
 
 \subsection{Setup}
 
-$64$ parallel environments, $128$-step rollouts, $4$ PPO epochs over $128$
-minibatches, learning rate $3\times10^{-4}$, $\gamma = 0.99$,
-$\lambda_{\text{gae}} = 0.95$, clip $0.2$, $V$ coefficient $0.5$, $Q$
-coefficient $0.5$, entropy coefficient $0.01$, $\lambda = 0.3$
-\eqref{eq:blend}. The network has $261{,}575$ parameters. Implementation in
-JAX/Flax, fully jitted and vectorised over environments and agent slots.
-Episodes are $500$ steps.
+Two configurations appear below, and every result states which it comes from.
+
+\emph{COMA-blend configuration} (\S\ref{sec:coma-run},
+\S\ref{sec:failedprediction}): $64$ parallel environments, $128$-step rollouts,
+$4$ PPO epochs over $128$ minibatches, learning rate $3\times10^{-4}$,
+$\gamma = 0.99$, $\lambda_{\text{gae}} = 0.95$, clip $0.2$, $V$ coefficient
+$0.5$, $Q$ coefficient $0.5$, entropy coefficient $0.01$, $\lambda = 0.3$
+\eqref{eq:blend}, mirror self-play, $261{,}575$ parameters.
+
+\emph{Current configuration} (\S\ref{sec:revealed},
+\S\ref{sec:hybridresults}): the same rollout shape with $64$ minibatches,
+gradient-norm clip $0.5$, $\gamma = 0.997$, value coefficient $0.25$, entropy
+coefficient $0.03$, $W_{\text{team}} = 1$ \eqref{eq:hybrid}, and $270{,}727$
+parameters. The learner plays against frozen past checkpoints drawn uniformly
+from a pool of $10$, refreshed every $10$ iterations.
+
+Both are implemented in JAX/Flax, fully jitted and vectorised over environments
+and agent slots. Episodes are $500$ steps.
 
 \subsection{Mechanism results}
 
@@ -921,9 +976,10 @@ target probability under the original head, unbounded after repair.
 old head saturated its bound and the new one exceeds it --- this is the direct
 empirical form of Proposition~\ref{prop:ceiling} and is cheap.}
 
-\subsection{Learning results (single run)}
+\subsection{Learning results (single run, COMA-blend configuration)}
+\label{sec:coma-run}
 
-Over $120$ iterations of the final configuration: mean episode reward rose
+Over $120$ iterations of the COMA-blend configuration: mean episode reward rose
 monotonically from $0.2$ to $0.8$; entropy fell from $2.6$ to $\approx 1.5$ and
 stabilised; the alias fraction was identically $0.000$ throughout. Value loss
 rose from $20$ to $110$ and the $Q$ loss from $20$ to $65$, which is
@@ -935,6 +991,7 @@ accuracy \emph{improved} by roughly $1.7\times$. This is the kind of reading
 that raw-scale regression requires, and it is why we do not normalise returns.
 
 \subsection{The pre-registered prediction that failed}
+\label{sec:failedprediction}
 
 Per D5 we must report a failed prediction. The sizing repair was expected to
 move attacks toward the requirement: the overshoot ratio (ships sent divided by
@@ -955,8 +1012,14 @@ $\capa$ is currently a trap action and the policy is correctly avoiding it ---
 which would mean that de-aliasing successfully made the action distinct, and
 thereby exposed that the action's \emph{semantics} are wrong. The fix would be
 to define $\capa$ against the \emph{predicted} garrison at arrival rather than
-the current one. \needsrun{test directly by re-running with an
-arrival-time-predicted gap and comparing the $\capa$ share and overshoot.}
+the current one. We have since made that change: $\capa$ is now sized
+against the requirement at the fleet's \emph{own} arrival step, counting the
+target's growth and every friendly and enemy fleet due before it, and the
+smallest sufficient size is found exactly by enumerating the discrete arrival
+times a fleet can have. A test flies the solved size through the engine and
+checks who owns the planet. \needsrun{re-measure the $\capa$ share and the
+overshoot ratio under arrival-time sizing; that is the test of the
+hypothesis.}
 
 We also cannot currently resolve whether the observed rise in co-arriving
 same-target launches ($0.075 \to 0.13$ per launch) is productive massing or
@@ -965,11 +1028,49 @@ counts overlap, not whether the overlapping fleets were jointly necessary. The
 evidence splits: the aggregate ships-to-requirement ratio rose ($0.5 \to 0.75$)
 while per-launch sufficiency stayed flat, which is the signature of several
 insufficient fleets combining; but the pre-registered reading of a rise in the
-co-arrival term specifically is waste. \needsrun{add a joint-sufficiency
-counter: for each co-arriving group, whether \emph{combined} ships exceed the
-requirement. The co-arrival pair mask is already computed, so this is nearly
-free, and it converts an ambiguous overlap score into a massing-versus-overkill
-split. This is the single most valuable missing instrument.}
+co-arrival term specifically is waste. The missing instrument now exists:
+co-arriving groups are split by \emph{joint sufficiency} into massing (the
+combined fleet was needed), overkill, and jointly insufficient.
+\needsrun{report that split for the current configuration.}
+
+\subsection{What the repaired system revealed}
+\label{sec:revealed}
+
+With the action space and the credit signal repaired, training still collapsed,
+and the three causes below were again invisible in the curves we were watching.
+Each is a single-run observation.
+
+\paragraph{Mirror self-play has no gradient toward winning.}
+Against an exact copy of itself the game is symmetric, so the expected terminal
+reward is zero for every policy. Three separate reward changes all ended in the
+same standoff: about $12$ planets a side and $95\%$ \waita. Playing the learner
+against frozen past checkpoints breaks the symmetry, because an opponent that
+does not adapt can be out-expanded.
+
+\paragraph{Exploration collapse looks like convergence.}
+With entropy coefficient $0.01$ the policy's entropy fell from $2.46$ to $1.78$
+while the \waita{} share rose from $0.55$ to $0.94$, monotonically, in every
+run. The frozen-opponent league is what showed this to be degradation and not a
+better equilibrium: the learner lost about nine games in ten to its \emph{own}
+earlier, higher-entropy checkpoints. It also explains why reward changes had no
+effect: they altered the value of attacking, and a policy that has stopped
+sampling attacks cannot learn from that.
+
+\paragraph{The discount hid the outcome.}
+At $\gamma = 0.99$ the terminal reward is discounted to $0.99^{300} \approx 0.05$
+from mid-game in a $500$-step episode, so no magnitude of terminal reward was
+visible there and the policy could see only the dense shaping.
+
+\subsection{Hybrid credit against attributed credit alone}
+\label{sec:hybridresults}
+
+We trained the hybrid of \eqref{eq:hybrid} and the attributed-credit-only
+system ($W_{\text{team}} = 0$) and played them head to head at matched
+iterations, balancing seats. The hybrid won $76.6\%$ of games at iteration $49$,
+$89.2\%$ at iteration $99$ and $87.0\%$ at iteration $149$. Team credit alone
+won $16\%$ against attributed credit alone. \needsrun{games per comparison and
+confidence intervals; these are one training run per arm, so seed variance is
+not yet measured.}
 
 \subsection{Required ablations and baselines}
 
@@ -977,31 +1078,32 @@ split. This is the single most valuable missing instrument.}
 \centering
 \caption{Ablations. Each row removes one component from the full system.
 Primary metric: win rate against the fixed scripted opponent; secondary:
-per-launch co-arrival waste (once the joint-sufficiency split of the previous
-subsection exists). Five seeds, mean $\pm$ 95\% CI.}
+co-arrival overkill share. Five seeds, mean $\pm$ 95\% CI.}
 \label{tab:ablation}
 \begin{tabular}{lcc}
 \toprule
-Configuration & Win rate & Co-arrival waste \\
+Configuration & Win rate & Overkill share \\
 \midrule
-Full system                          & \needsrun{} & \needsrun{} \\
-$-$ unbounded logit (bounded head)   & \needsrun{} & \needsrun{} \\
-$-$ de-aliasing (round-up floor)     & \needsrun{} & \needsrun{} \\
-$-$ GAE blend ($\lambda$: COMA only) & \needsrun{} & \needsrun{} \\
-$-$ COMA ($\lambda = 0$)             & \needsrun{} & \needsrun{} \\
-$-$ self-attention                   & \needsrun{} & \needsrun{} \\
-$-$ claim ledger                     & \needsrun{} & \needsrun{} \\
+Full system                                   & \needsrun{} & \needsrun{} \\
+$-$ unbounded logit (bounded head)            & \needsrun{} & \needsrun{} \\
+$-$ de-aliasing (round-up floor)              & \needsrun{} & \needsrun{} \\
+$-$ team advantage ($W_{\text{team}} = 0$)    & \needsrun{} & \needsrun{} \\
+$-$ attributed credit (team only)             & \needsrun{} & \needsrun{} \\
+$-$ league (mirror self-play)                 & \needsrun{} & \needsrun{} \\
+$-$ self-attention                            & \needsrun{} & \needsrun{} \\
+$-$ claim ledger                              & \needsrun{} & \needsrun{} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:ablation} specifies the ablation grid. The
-$-$\,GAE\,blend row is the direct test of \S\ref{sec:amplification} and should
-be paired with logged $\operatorname{std}(A^{\text{coma}})$ versus
-$\sqrt{2\mathcal{L}_Q}$; the $-$\,de-aliasing row is the direct test of
-\S\ref{sec:aliasing}. External baselines (IPPO; MAPPO without attention or
-COMA; a value-decomposition method such as QMIX adapted to the factored action
-space) are needed for absolute context. As a reference point, before any of the
+Table~\ref{tab:ablation} specifies the ablation grid. The $-$\,de-aliasing row
+is the direct test of \S\ref{sec:aliasing}, and the two credit rows repeat
+\S\ref{sec:hybridresults} against a fixed opponent. \S\ref{sec:amplification}
+can no longer be tested in the current system: it needs the COMA head of the
+earlier revision reinstated, with $\operatorname{std}(A^{\text{coma}})$ logged
+against $\sqrt{2\mathcal{L}_Q}$. External baselines (IPPO; plain MAPPO without
+attention or attribution; a value-decomposition method such as QMIX adapted to
+the factored action space) are needed for absolute context. As a reference point, before any of the
 work reported here, this architecture plateaued at $50$--$63\%$ against the
 scripted opponent under \emph{both} evolution strategies and PPO --- the
 optimiser-independence of that plateau is what first suggested a capacity or
@@ -1020,22 +1122,26 @@ Proposition~\ref{prop:ceiling}, the aliasing analysis of
 Propositions~\ref{prop:entropy}--\ref{prop:attenuation}, and the enumerated
 correctness of the de-aliasing rule --- are established. The claim that
 repairing these degeneracies \emph{improves task performance} is, at
-submission time, supported by one run of one configuration without seeds,
-ablations, or external baselines. We have deliberately not presented the
-single run as if it were more than that.
+submission time, supported by single runs without seeds, ablations, or external
+baselines, and the one comparative result (\S\ref{sec:hybridresults}) is a
+self-play head-to-head between two of our own systems. We have deliberately not
+presented these as more than that.
 
 The residual-amplification argument of \S\ref{sec:amplification} is
 mechanistic, supported by the measured magnitude of the $Q$ regression loss but
 not by a measured signal-to-noise ratio, because we did not log the COMA
-advantage's dispersion. This is the cheapest missing measurement in the paper.
+advantage's dispersion. Since the current system has no COMA head, taking that
+measurement now means reinstating the earlier revision.
 
-Three design choices are unvalidated. The counterfactual acts on the target
-dimension only, with the sizing action sharing the agent's advantage; a
-factored counterfactual over both dimensions is the natural comparison.
-Environment state is not restored on resume, which is acceptable for on-policy
+Several design choices are unvalidated. $W_{\text{team}} = 1$ in
+\eqref{eq:hybrid} was set by reasoning, not by a sweep. The attribution rules
+of \S\ref{sec:factorization} are one reasonable choice among several, most
+visibly the equal split of the timeout pot. The sizing action shares the agent's
+advantage instead of receiving credit of its own. The scripted opponent used
+for the $50$--$63\%$ reference point belongs to an earlier revision of the code
+base and must be ported before Table~\ref{tab:ablation} can be filled. And
+environment state is not restored on resume, which is acceptable for on-policy
 PPO but means a long run is a sequence of independently-initialised segments.
-And $\lambda = 0.3$ in \eqref{eq:blend} was set by reasoning about scale, not
-by a sweep.
 
 Finally, the results are from one domain. We believe the three degeneracies are
 general --- bounded logits appear wherever a score passes through a saturating
@@ -1057,7 +1163,13 @@ space in which distinct actions did the same thing, and a counterfactual
 estimator whose signal was smaller than its own approximation error and which
 normalisation then amplified into noise.
 
-The uncomfortable common feature is that all three were invisible in reward,
+Repairing them was not the end of it. The counterfactual head gave way to
+attributing the reward itself, attributed credit turned out to be biased where
+team credit was unbiased and diluted, and their sum worked better than either.
+The symmetric self-play standoff and the collapse onto waiting were found the
+same way the three degeneracies were: by an instrument built to see them.
+
+The uncomfortable common feature is that all of these were invisible in reward,
 loss, and entropy. If there is one transferable claim in this paper it is that
 in cooperative MARL, \textbf{the expressiveness of the per-agent decision
 problem should be measured before the credit-assignment algorithm is

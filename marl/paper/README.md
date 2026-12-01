@@ -1,8 +1,8 @@
 # AAMAS paper draft
 
-`paper.tex` is a complete draft of a full-paper submission built from the actual
-work in `marl/`. Every number in it is either measured (traceable to a source
-file or a logged W&B series) or wrapped in `\needsrun{}`.
+`paper.tex` is a draft of a full-paper submission built from the work in
+`marl/`. Every number in it is either measured (traceable to a source file, a
+commit message or a logged W&B series) or wrapped in `\needsrun{}`.
 
 ## Build
 
@@ -25,6 +25,9 @@ deleted before submission: `\needsrun{}` (red, marks an unmeasured number) and
 `\draftnote{}` (blue, marks a prose decision for us). If either still renders,
 the paper is not ready.
 
+The last revision of the draft was checked statically only (labels, citations,
+balanced environments); it has not been compiled since.
+
 ## What the paper claims
 
 Thesis: coordination failures in cooperative MARL get diagnosed as
@@ -33,78 +36,76 @@ algorithms. We hit three degeneracies elsewhere in the system that each
 independently destroyed the information credit assignment was supposed to
 distribute, and none of them showed up in reward, loss, or entropy curves.
 
-| § | Finding | Source |
+| § | Finding | Where it lives now |
 |---|---|---|
-| 4.1 | Bounded-logit confidence ceiling: max prob $\le e^b/(e^b+n-1) = 0.45$ | `models/policy_network.py` `TargetLogitHead` |
-| 4.2 | Action aliasing: entropy bonus biased by alias multiplicity; COMA advantage attenuated to 0 | `training/mappo.py` `compute_ship_action_mask` |
-| 4.3 | Counterfactual residual amplification: COMA advantage dominated by the Q head's own error, then normalized to unit variance | `training/mappo.py` `COMA_LAMBDA` |
-| 5.1 | Temporal/spatial credit factorisation for a **transient** agent population | `mappo.blend_advantages`, `policy_network.coma_q` |
-| 5.3 | De-aliasing by consequence-distinct legality | `mappo.compute_ship_action_mask`, `rollout.compute_send_sizes` |
-| 5.4 | Arrival-bucketed claim ledger (`COVERED_MARGIN`) | `training/rollout.py`, `config.py` |
+| 4.1 | Bounded-logit confidence ceiling: max prob $\le e^b/(e^b+n-1) = 0.45$ | `models/policy_network.py` `TargetLogitHead` (the repaired head) |
+| 4.2 | Action aliasing: entropy bonus biased by alias multiplicity; in fully aliased states it is the only gradient | `training/mappo.py` `compute_ship_action_mask` |
+| 4.3 | Counterfactual residual amplification in the COMA advantage | **Earlier revision only.** The COMA head was removed; this section is a post-mortem |
+| 5.1 | Credit for a transient agent population: attributed per-planet reward streams and traces, plus a team advantage (hybrid) | `training/attribution.py`, `training/reward.py`, `training/mappo.py` (`W_TEAM`, `team_value`, `compute_planet_gae`, `compute_team_gae`) |
+| 5.3 | De-aliasing by consequence-distinct legality | `mappo.compute_ship_action_mask`, `rollout.compute_send_sizes`, `tests/capture_size_test.py` |
+| 5.4 | Arrival-bucketed claim ledger (`COVERED_MARGIN`) | `training/rollout.py`, `training/config.py` |
 | 5.5 | Exact on-policy replay under sibling-dependent masks | `mappo.recompute_log_probs_and_value` |
 | 6 | Diagnostic discipline: denominators, conditioned ratios, derived chance baselines, negative controls | `training/metrics.py`, `training/train.py` |
+| 7.5 | Mirror self-play standoff, exploration collapse onto `WAIT`, discount hiding the outcome | `training/train.py` (league), `training/mappo.py` (`ENTROPY_COEF`, `GAMMA`) |
+| 7.6 | Hybrid credit beats attributed credit alone 76.6% / 89.2% / 87.0% head to head | commit "Hybrid credit assignment: per-planet advantage plus a team advantage" |
 
-Propositions 1–3 are stated and proved in-line; they are short and are the
-part of the paper that does not depend on getting more runs.
+The results in §7.3 and §7.4 were logged on the earlier COMA-blend
+configuration; the paper labels them as such.
 
 ## Blocking gaps before submission
 
 Ordered by how much each one costs us with reviewers.
 
-1. **Win rate against `precise_expansion`, for the repaired agent.** This is
-   the headline number and it is absent. The paper currently reports only the
-   pre-work 50–63% plateau as context. 5 seeds, mean ± 95% CI.
-2. **Ablation grid** (Table 2 in the paper, all cells empty): full system;
-   −unbounded logit; −de-aliasing; −GAE blend (COMA only); −COMA; −attention;
-   −claim ledger. The −GAE-blend and −de-aliasing rows are the direct
-   empirical tests of §4.3 and §4.2 respectively — without them those two
-   sections are mechanism arguments only.
-3. **External baselines**: IPPO, plain MAPPO (no attention/COMA), and a
-   value-decomposition method adapted to the factored action space.
-4. **`std(coma_adv)` over active planets vs `sqrt(2 * q_loss)`.** One logged
-   scalar. It converts §4.3 from a mechanism argument into a measured
-   signal-to-noise ratio. Cheapest high-value item on this list.
-5. **Realised `max_i pi(i)`** under the old bounded head and the new one.
-   Directly confirms Proposition 1 empirically. Also cheap.
-6. **Joint-sufficiency counter** in `compute_double_targeting`: for each
-   co-arriving group, whether the *combined* fleet exceeds the requirement.
-   The `(P,P)` co-arrival pair mask is already computed, so this is nearly
-   free, and it is the only way to split the rising `same_window_double_frac`
-   into productive massing vs overkill. The paper currently reports that split
-   as **unresolved**, which is honest but weak.
-7. **Stage-1-only alias measurement** (`floor as legality`, without
-   distinctness) for the middle row of Table 1 — we have the alias fraction
-   (0.562) but not the legal/distinct counts.
-8. Re-measure `mean_distinct_sizes` **foreign-only** so Table 1's first and
-   last rows compare the same population. Right now the 1.606 figure is an
-   all-decision number and the table says so in its caption.
+1. **Win rate against a fixed scripted opponent, for the current agent.** This
+   is the headline number and it is absent. The scripted opponent
+   (`precise_expansion`) lives only in the git history of this repository and
+   has to be ported back first. 5 seeds, mean ± 95% CI.
+2. **Ablation grid** (Table 2, all cells empty): full system; −unbounded logit;
+   −de-aliasing; −team advantage; −attributed credit; −league; −attention;
+   −claim ledger.
+3. **Hybrid comparison statistics**: games per comparison, confidence
+   intervals, and more than one training run per arm.
+4. **External baselines**: IPPO, plain MAPPO (no attention or attribution), and
+   a value-decomposition method adapted to the factored action space.
+5. **§4.3 is unmeasured and now harder to measure.** It needs the COMA head of
+   the earlier revision reinstated, with `std(coma_adv)` over active planets
+   logged against `sqrt(2 * q_loss)`. Decide whether to do that or cut the
+   section down to a remark.
+6. **Realised `max_i pi(i)`** under the old bounded head and the new one.
+   Directly confirms Proposition 1 empirically. Cheap.
+7. **Re-measure `CAPTURE` share and overshoot** under arrival-time sizing. This
+   is the test of the "trap action" hypothesis in §7.4.
+8. **Report the massing / overkill / jointly-insufficient split** for the
+   current configuration. The counter exists in `training/metrics.py`; the
+   numbers are not in the paper.
+9. **Stage-1-only alias measurement** (`floor as legality`, without
+   distinctness) for the middle row of Table 1.
+10. Re-measure `mean_distinct_sizes` **foreign-only** so Table 1's first and
+    last rows compare the same population.
+11. A figure showing the defective runs' reward, loss and entropy curves
+    looking healthy. The paper's central "silent" claim currently rests on
+    prose.
 
 ## Two metrics deliberately excluded
 
-Both are logged, both are mis-defined, and neither appears as a result. §6
-discusses them as instrumentation failures instead, which is a legitimate use
-of them; do not promote either to a results table.
+Both were logged in the COMA-blend revision, both were mis-defined, and neither
+appears as a result. §6 discusses them as instrumentation failures instead.
 
-- **`large_capture_success_rate`** — numerator counts planets that changed
-  owner, gated to previously-non-active-player owners, and is not attributed
-  to the `CAPTURE` action; denominator counts `CAPTURE` actions at large
-  targets. Different populations. Captures from a live opponent can never
-  enter the numerator.
+- **`large_capture_success_rate`** — numerator counted planets that changed
+  owner, gated to previously-non-active-player owners, and was not attributed
+  to the `CAPTURE` action; denominator counted `CAPTURE` actions at large
+  targets. Different populations.
 - **`early_win_rate`** — `eliminations / terminations` where the elimination
-  predicate is `active_player_count <= 1`, which is symmetric. Our agent
-  *being* wiped out counts the same as our agent winning. Valid as a
-  decisiveness measure, invalid as a win rate.
-
-Fixing either is production-side (`training/train.py`, `training/metrics.py`).
+  predicate is symmetric, so our agent being wiped out counted the same as our
+  agent winning. Valid as a decisiveness measure, invalid as a win rate.
 
 ## Citation status
 
-`references.bib` entries have correct authors/titles/venues/years to the best
-of my knowledge, but **page numbers, volumes and exact proceedings titles are
-unverified**. Regenerate every entry from DBLP before submitting. Two to check
-carefully: the VDN entry (arXiv 2017, AAMAS 2018 — the bib currently says
-AAMAS 2018) and the Wolpert & Tumer entry (2001 vs 2002 depending on the
-volume).
+`references.bib` entries have authors, titles, venues and years from memory;
+**page numbers, volumes and exact proceedings titles are unverified**.
+Regenerate every entry from DBLP before submitting. Check three carefully: the
+VDN entry (arXiv 2017, AAMAS 2018), the Wolpert & Tumer entry (2001 vs 2002),
+and the newly added Baram, Tennenholtz & Mannor entry (UAI 2021).
 
 ## Missing metadata
 

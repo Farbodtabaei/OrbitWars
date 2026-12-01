@@ -110,9 +110,9 @@ This is research in progress, not a finished result.
   87.0% at 149 (recorded with the change, commit `ebcb2bd`).
 - There is no multi-seed evaluation and no comparison against an external
   baseline yet.
-- [marl/paper/](marl/paper/) is a draft describing an earlier iteration that
-  used a COMA counterfactual critic. The code has since moved to the hybrid
-  credit scheme above, and the draft has not been updated to match.
+- [marl/paper/](marl/paper/) is a draft write-up of the work. Its unmeasured
+  numbers are marked in the source, and its README lists what is still missing
+  before it could be submitted.
 
 ## History
 
